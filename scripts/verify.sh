@@ -122,7 +122,7 @@ WORK=$(mktemp -d "$VERIFY/work-XXXXXX") || { echo "cannot make a folder in $VERI
 # to standard error.
 look_at_sockets() {
   local files status=0 state
-  files=$("$LSOF" -nP -a -p "$1" -d '^txt' -F tn) || status=$?
+  files=$("$LSOF" -nP -a -p "$1" -d '^txt' -F ftn) || status=$?
   awk '/^f/ { inet = 0 } /^tIPv[46]$/ { inet = 1 }
     inet && /^n/ { name = substr($0, 2); sub(/.*->/, "", name); print name }' <<<"$files"
   if [ "$status" -ne 0 ] || ! grep -q '^f' <<<"$files"; then
