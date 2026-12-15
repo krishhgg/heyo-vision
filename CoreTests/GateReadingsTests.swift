@@ -778,6 +778,39 @@ struct GateReadingsTests {
     readings.expect(nil, at: ms(34))
   }
 
+  // A session read that started before the newest time arrives late and shows a lock. The next
+  // reading shows no lock, which is an unlock, so a focus read from while the lock held does not
+  // count, whether it had finished or was in flight.
+  @Test func aLockThatAnOutOfOrderReadingShowedDiscardsFocusWhenItEnds() {
+    var readings = ready()
+    readings.expect(nil, at: ms(20))
+    readings.recordSession(locked, at: ms(10))
+    readings.poll(at: ms(22))
+    var inFlight = readings
+    readings.read(at: ms(22))
+    readings.recordSession(unlocked, at: ms(30))
+    readings.expect(.unconfirmed, at: ms(31))
+    readings.read(at: ms(32))
+    readings.expect(nil, at: ms(33))
+    let ticket = inFlight.startFocusRead(frontmostApp: .known(editor), at: ms(22))
+    inFlight.recordSession(unlocked, at: ms(30))
+    inFlight.finish(ticket, .known(textArea), kept: false)
+    inFlight.expect(.unconfirmed, at: ms(31))
+  }
+
+  // The session resigns and no notice says that it became active again. The reading that shows it
+  // back on the console is a transition, so a focus read from while it was away does not count.
+  @Test(arguments: [ms(10), nil] as [GateTime?])
+  func aReadingThatEndsAResignationDiscardsTheFocusReading(noticed: GateTime?) {
+    var readings = ready()
+    readings.note(.sessionResigned, at: noticed)
+    readings.read(at: ms(20))
+    readings.recordSession(unlocked, at: ms(30))
+    readings.expect(.unconfirmed, at: ms(31))
+    readings.read(at: ms(32))
+    readings.expect(nil, at: ms(33))
+  }
+
   // A time from the boot before does not bring that boot back. Nothing read at it counts, and the
   // gate stays in the new boot.
   @Test func aBootTheGateHasLeftDoesNotComeBack() {

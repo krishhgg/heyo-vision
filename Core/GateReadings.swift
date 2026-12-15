@@ -174,6 +174,8 @@ public struct GateReadings: Sendable {
   private var lastTrusted: Bool?
   private var lastPaused: Bool?
   private var lastObservation: FocusObservation?
+  /// What the session was last shown or told to be. A reading that differs is a transition. A
+  /// reading that cannot show the console does not set it to unlocked.
   private var lastSession: SessionState?
 
   public init() {}
@@ -238,13 +240,13 @@ public struct GateReadings: Sendable {
     let state = observation?.state ?? .unreadable
     if let latest, latest.boot == time.boot, time.nanoseconds < latest.nanoseconds {
       discardReadings()
-      if state == .locked { dictionaryLocked = true }
+      if state == .locked { (dictionaryLocked, lastSession) = (true, .locked) }
       return
     }
     let dated = untimedResignation == .dated
     let settles = observe(time)
     if state != lastSession { discardFocus() }
-    lastSession = state
+    if settles || state != .unlocked { lastSession = state }
     switch state {
     case .locked:
       dictionaryLocked = true
@@ -289,6 +291,7 @@ public struct GateReadings: Sendable {
       offConsole = nil
     case .sessionResigned:
       offConsole = time.map { Timed(reading: .known(true), started: $0) }
+      lastSession = .offConsole
       if time == nil { untimedResignation = .undated }
     case .sessionActivated:
       if settles { untimedResignation = nil }
