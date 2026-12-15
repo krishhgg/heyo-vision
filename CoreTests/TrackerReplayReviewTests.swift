@@ -10,6 +10,10 @@ private let live = LiveConditions(
   frontmostApp: .known("com.example.Editor"),
   exclusions: .known(ExclusionList()), secureInput: false,
   accessibilityTrusted: true, focusObservation: .observing, paused: false)
+private let paused = LiveConditions(
+  frontmostApp: .known("com.example.Editor"),
+  exclusions: .known(ExclusionList()), secureInput: false,
+  accessibilityTrusted: true, focusObservation: .observing, paused: true)
 
 private func t(_ boot: UUID, _ n: UInt64) -> GateTime {
   GateTime(boot: boot, continuous: n, uptimeBefore: n, uptimeAfter: n)!
@@ -93,5 +97,54 @@ struct TrackerReplayReviewTests {
     #expect(early.answer.stops[.input] == .unconfirmed)
     let decision = gate.decide(live, clockFailedAt: 300_000_000)
     #expect(decision.answer.stops[.input] == .captureFault)
+  }
+
+  // The gate fails a sample in boot a, then pauses in boot b. The pause comes first and the
+  // failure after it. The gate made the failure before the pause, so the tracker stays in boot b.
+  @Test func aFailureDelayedPastABootChangeDoesNotMoveTheTrackerBack() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = gate.sessionIsDue(at: t(a, 0))
+    let old = gate.decide(live, clockFailedAt: 1)
+    _ = tracker.apply(gate.decide(paused, at: t(b, 2)), date: wall)
+    #expect(tracker.apply(old, date: wall).isEmpty)
+    _ = tracker.apply(gate.decide(paused, at: t(b, 3)), date: wall)
+    #expect(tracker.latest == r(b, 3))
+  }
+
+  // The same delayed failure, then the current decision again. Neither changes anything.
+  @Test func aReplayAfterADelayedFailureChangesNothing() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = gate.sessionIsDue(at: t(a, 0))
+    let old = gate.decide(live, clockFailedAt: 1)
+    let current = gate.decide(paused, at: t(b, 2))
+    _ = tracker.apply(current, date: wall)
+    _ = tracker.apply(old, date: wall)
+    #expect(tracker.apply(current, date: wall).isEmpty)
+    #expect(tracker.latest == r(b, 2))
+  }
+
+  // The limit wait, the last of them in boot b, when a later failure from boot a comes. Placing
+  // the waiting ones takes the tracker out of boot a, so that failure does not wait and the next
+  // pause in boot b is applied. The later failure comes from a copy of the gate, which is the
+  // only way a failure in boot a can carry a number above the one in boot b without a counted
+  // time between them.
+  @Test func aFailureFromABootLeftAtTheLimitDoesNotWait() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = gate.sessionIsDue(at: t(a, 0))
+    for n in 1..<CaptureGapTracker.waitingLimit {
+      _ = tracker.apply(gate.decide(live, clockFailedAt: UInt64(n)), date: wall)
+    }
+    var copy = gate
+    _ = copy.decide(live, at: t(a, 256))
+    let delayed = copy.decide(live, clockFailedAt: 257)
+    _ = gate.sessionIsDue(at: t(b, 0))
+    _ = tracker.apply(gate.decide(live, clockFailedAt: 1), date: wall)
+    _ = tracker.apply(delayed, date: wall)
+    #expect(tracker.latest?.boot == b)
+    _ = tracker.apply(gate.decide(paused, at: t(b, 2)), date: wall)
+    #expect(tracker.open[.input]?.reason == .userPaused)
   }
 }

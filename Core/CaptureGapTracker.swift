@@ -10,6 +10,11 @@ import Foundation
 /// tracker has left first places waiting decisions, then closes the resulting open gaps at the
 /// newest decision. The tracker keeps one entry for each boot it has left, so its memory of them
 /// grows by one entry per boot change. A running process does not see a boot change.
+///
+/// The tracker is for the decisions of one `GateReadings` value. The gate numbers its decisions
+/// in the order it makes them, through every boot, and the tracker orders decisions by that
+/// number. The numbers of a second value, or of a copy, do not compare with the first's, so the
+/// tracker cannot order decisions from two.
 public struct CaptureGapTracker: Equatable, Sendable {
   /// The most decisions that wait.
   static let waitingLimit = 256
@@ -22,8 +27,8 @@ public struct CaptureGapTracker: Equatable, Sendable {
   public private(set) var open: [CaptureStream: OpenGap] = [:]
   /// The time of the newest decision. Nil before the first decision and after a flush.
   public private(set) var latest: RecordTime?
-  /// The boot and serial of the last `GateDecision` applied. A flush keeps it.
-  private var applied: Placed?
+  /// The serial of the last `GateDecision` applied. A flush and a boot change keep it.
+  private var applied: Int?
   /// The boots the tracker has left.
   private var left: Set<UUID> = []
   /// Where the last flush closed the gaps. Nothing in the same boot is placed before it.
@@ -34,11 +39,6 @@ public struct CaptureGapTracker: Equatable, Sendable {
   private struct Waiting: Equatable, Sendable {
     var decision: GateDecision
     var date: Date
-  }
-
-  private struct Placed: Equatable, Sendable {
-    var boot: UUID
-    var serial: Int
   }
 
   public init() {}
@@ -80,8 +80,9 @@ public struct CaptureGapTracker: Equatable, Sendable {
   /// Applies a decision of `GateReadings` at its boot and host time, with `date` read from the wall
   /// clock when it was made. A decision with no boot, made before the gate had any time, or from a
   /// boot the tracker has left, changes nothing. A decision the gate made before the last one
-  /// applied in its boot is ignored, even after a flush, and so is a decision the gate made no
-  /// later than one that waits. The last one applied is ignored too, unless it comes again after a
+  /// applied is ignored, in any boot and even after a flush, and so is a decision the gate made no
+  /// later than one that waits. So a decision delayed past a boot change does not move the tracker
+  /// back to the old boot. The last one applied is ignored too, unless it comes again after a
   /// flush, before the tracker applies another decision and while none waits. It then counts as a
   /// first decision and is placed no earlier than the flush. A stream that the previous decision
   /// allowed and whose `validUntil` this one came at or after first stops as `unconfirmed`, at the
@@ -91,13 +92,15 @@ public struct CaptureGapTracker: Equatable, Sendable {
   /// neither, the wall clock is counted back from `date`.
   ///
   /// A decision whose clock sample failed gives a host time that is late by any time the Mac slept
-  /// since the last time the gate counted. So it waits, and returns nothing, until a decision made
-  /// at a time that counted, a flush, or a decision that comes when `waitingLimit` wait. Decisions
-  /// that come while one waits wait behind it. When a decision made at a time that counted comes
-  /// in the same boot, each waiting failed decision is placed at that decision's host time less
-  /// the time between the two continuous reads. A decision from another boot leaves it at its host
-  /// time. When `waitingLimit` decisions wait and another comes, the waiting ones are placed
-  /// first, each at its host time, and the gaps that closes are returned. So no more than
+  /// since the last time the gate counted. So it waits until a decision made at a time that
+  /// counted, a flush, or a decision that comes when `waitingLimit` wait. Its call returns no gaps
+  /// unless `waitingLimit` already waited. Decisions that come while one waits wait behind it.
+  /// When a decision made at a time that counted comes in the same boot, each waiting failed
+  /// decision is placed at that decision's host time less the time between the two continuous
+  /// reads. One made at a time that counted in another boot leaves it at its host time. When
+  /// `waitingLimit` decisions wait and another comes, the waiting ones are placed first, each at
+  /// its host time, and the call returns the gaps that closes. When placing them takes the tracker
+  /// out of the new decision's boot, that decision changes nothing more. So no more than
   /// `waitingLimit` decisions wait, and what is lost is the later clock sample that would have
   /// bounded how late those host times are. A stream's `unconfirmed` moment moves with its
   /// decision and never before the decision the gate made before it. Nothing is placed before
@@ -107,9 +110,8 @@ public struct CaptureGapTracker: Equatable, Sendable {
     guard let boot = decision.boot, let host = decision.host, !left.contains(boot) else {
       return []
     }
-    let placed = applied?.boot == boot ? applied?.serial : nil
     let again = waiting.isEmpty && latest == nil
-    if let newest = waiting.last?.decision.serial ?? placed,
+    if let newest = waiting.last?.decision.serial ?? applied,
       decision.serial < newest || (decision.serial == newest && !again)
     {
       return []
@@ -117,6 +119,7 @@ public struct CaptureGapTracker: Equatable, Sendable {
     let counted = decision.time != nil && decision.read != nil
     let full = waiting.count >= Self.waitingLimit
     var closed = full ? settle(boot: nil, host: host, read: nil) : []
+    guard !left.contains(boot) else { return closed }
     guard counted || (decision.time != nil && waiting.isEmpty) else {
       waiting.append(Waiting(decision: decision, date: date))
       return closed
@@ -155,10 +158,10 @@ public struct CaptureGapTracker: Equatable, Sendable {
       return []
     }
     let known = latest.flatMap { $0.boot == boot ? $0 : nil }
-    if known != nil, let applied, applied.boot == boot, decision.serial <= applied.serial {
+    if let applied, decision.serial < applied || (known != nil && decision.serial == applied) {
       return []
     }
-    applied = Placed(boot: boot, serial: decision.serial)
+    applied = decision.serial
     let last = [known, flushed].compactMap { $0 }.filter { $0.boot == boot }
       .max { $0.monotonic < $1.monotonic }
     let zero = MonotonicTime(nanoseconds: 0)
@@ -201,7 +204,7 @@ public struct CaptureGapTracker: Equatable, Sendable {
   /// boot, closes the gaps at the newest decision. When there is no newest decision once the
   /// waiting ones are placed, a time in a boot the tracker has left changes nothing more. The next
   /// decision applied counts as a first, though a `GateDecision` the gate made before the last one
-  /// applied in its boot is still ignored. A decision of `GateReadings` that comes afterward in the
+  /// applied is still ignored. A decision of `GateReadings` that comes afterward in the
   /// boot of the flush is placed no earlier than the time the flush closed the gaps at.
   public mutating func flush(at time: RecordTime) -> [CaptureGap] {
     var closed = settle(boot: time.boot, host: time.monotonic, read: nil)
