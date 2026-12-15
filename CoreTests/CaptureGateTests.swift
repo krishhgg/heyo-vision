@@ -28,6 +28,14 @@ func conditions(_ change: (inout CaptureConditions) -> Void) -> CaptureCondition
 
 let passwordField = FocusedElement(role: "AXTextField", subrole: "AXSecureTextField")
 
+/// The default exclusions plus entries that are known to be well formed.
+func exclusions(adding entries: [String]) -> ExclusionList {
+  guard case .known(let list) = ExclusionList.adding(entries) else {
+    preconditionFailure("the entries are not well formed")
+  }
+  return list
+}
+
 func everyStream(_ reason: CaptureGap.Reason) -> [CaptureStream: CaptureGap.Reason] {
   Dictionary(uniqueKeysWithValues: CaptureStream.allCases.map { ($0, reason) })
 }
@@ -62,6 +70,11 @@ struct CaptureGateTests {
     (conditions { $0.frontmostApp = .known(" com.apple.Passwords ") }, .captureFault),
     (conditions { $0.frontmostApp = .known("com.example.editor\n") }, .captureFault),
     (conditions { $0.frontmostApp = .known("\tcom.example.editor") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("com.apple.Pass\nwords") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("com.apple.Pass\0words") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("com.apple.Pass words") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("com.apple.Pass\u{200B}words") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("com.\u{0430}pple.Passwords") }, .captureFault),
     (conditions { $0.exclusions = .unreadable }, .captureFault),
     (conditions { $0.exclusions = .unconfirmed }, .unconfirmed),
     (conditions { $0.frontmostApp = .permissionMissing }, .permissionMissing),
@@ -92,10 +105,61 @@ struct CaptureGateTests {
     FocusedElement(role: "AXTextField", subrole: "AXSecureTextField\n"),
     FocusedElement(role: "AXTextField", subrole: nil, owner: ""),
     FocusedElement(role: "AXTextField", subrole: nil, owner: " com.example.editor"),
+    FocusedElement(role: "AXTe\0xtField", subrole: nil),
+    FocusedElement(role: "AXText Field", subrole: nil),
+    FocusedElement(role: "AXTextField", subrole: "AXSecure\nTextField"),
+    FocusedElement(role: "AXTextField", subrole: "AXSecure\u{200B}TextField"),
+    FocusedElement(role: "AXTextField", subrole: nil, owner: "com.apple.Pass\0words"),
+    FocusedElement(role: "AXTextField", subrole: nil, owner: "com.\u{0430}pple.Passwords"),
+    FocusedElement(role: nil, subrole: nil, owner: editor),
+    FocusedElement(role: "AXTextField", subrole: nil, owner: nil),
+    FocusedElement(role: "AXTextField", subrole: nil, owner: editor, subroleWasRead: false),
   ])
   func aMalformedElementStopsEveryStreamWhoeverMadeIt(_ element: FocusedElement) {
     let decision = CaptureGate.decide(conditions { $0.focusedElement = .known(element) })
     #expect(decision.stops == everyStream(.captureFault))
+  }
+
+  // One failed part of the element read does not hide what the other parts show, so the gap log
+  // names the privacy stop and not a fault.
+  @Test(arguments: [
+    (
+      FocusedElement(role: "AXTextField", subrole: "AXSecureTextField", owner: nil),
+      CaptureGap.Reason.secureTextField
+    ),
+    (FocusedElement(role: nil, subrole: "AXSecureTextField", owner: editor), .secureTextField),
+    (
+      FocusedElement(role: "AXSecureTextField", subrole: nil, owner: nil, subroleWasRead: false),
+      .secureTextField
+    ),
+    (
+      FocusedElement(role: "AXText\nField", subrole: "AXSecureTextField", owner: editor),
+      .secureTextField
+    ),
+    (
+      FocusedElement(
+        role: "AXTextField", subrole: nil, owner: "com.apple.Passwords", subroleWasRead: false),
+      .excludedApp
+    ),
+    (FocusedElement(role: nil, subrole: nil, owner: "com.bitwarden.desktop.helper"), .excludedApp),
+    (FocusedElement(role: "AXTextField", subrole: " ", owner: "com.apple.Passwords"), .excludedApp),
+  ])
+  func anIncompleteElementStillReportsWhatItShows(
+    _ element: FocusedElement, reason: CaptureGap.Reason
+  ) {
+    let decision = CaptureGate.decide(conditions { $0.focusedElement = .known(element) })
+    #expect(decision.stops == everyStream(reason))
+  }
+
+  // `AXUnknown` is what an element answers when it declares no role or no subrole. It is a
+  // well-formed answer that names no secure text field, like any other role.
+  @Test func anElementThatDeclaresNoRoleIsNotASecureField() {
+    for element in [
+      FocusedElement(role: "AXUnknown", subrole: nil),
+      FocusedElement(role: "AXTextField", subrole: "AXUnknown"),
+    ] {
+      #expect(CaptureGate.decide(conditions { $0.focusedElement = .known(element) }).allowsAll)
+    }
   }
 
   // A floating panel of an excluded app has focus while another app is frontmost.
@@ -106,7 +170,7 @@ struct CaptureGateTests {
   func anExcludedOwnerOfTheFocusedElementStopsEveryStream(_ owner: String) {
     let decision = CaptureGate.decide(
       conditions {
-        $0.exclusions = .known(ExclusionList(adding: ["com.example.vault"]))
+        $0.exclusions = ExclusionList.adding(["com.example.vault"])
         $0.focusedElement = .known(FocusedElement(role: "AXTextField", subrole: nil, owner: owner))
       })
     #expect(decision.stops == everyStream(.excludedApp))
@@ -214,9 +278,50 @@ struct CaptureGateTests {
     let decision = CaptureGate.decide(
       conditions {
         $0.frontmostApp = .known("com.example.Vault")
-        $0.exclusions = .known(ExclusionList(adding: ["com.example.vault"]))
+        $0.exclusions = ExclusionList.adding(["com.example.vault"])
       })
     #expect(decision.stops == everyStream(.excludedApp))
+  }
+
+  // An entry that is not a well-formed name could never match the app the user meant, so the
+  // gate stops instead of running without that exclusion.
+  @Test(arguments: ["com.example.va\0ult", "com.example.va ult", "com.ex\u{0430}mple.vault"])
+  func aMalformedUserExclusionStopsEveryStream(_ entry: String) {
+    let saved = ExclusionList.adding(["com.example.other", entry])
+    #expect(saved == .unreadable)
+    let decision = CaptureGate.decide(
+      conditions {
+        $0.frontmostApp = .known("com.example.vault")
+        $0.exclusions = saved
+      })
+    #expect(decision.stops == everyStream(.captureFault))
+  }
+
+  // Only gaze uses the camera, so the camera reason never reaches another stream's gaps.
+  @Test func theCameraReasonIsReportedOnlyForGaze() {
+    let decision = CaptureGate.decide(
+      conditions {
+        $0.streams[.gaze] = .cameraInUse
+        $0.streams[.input] = .cameraInUse
+      })
+    #expect(decision.stops == [.gaze: .cameraInUse, .input: .captureFault])
+  }
+}
+
+struct WellFormedNameTests {
+  @Test(arguments: [
+    "com.apple.Passwords", "be.kyuran.kypass-mac", "org.example.my_app", "AXTextField", "a", "7",
+  ])
+  func acceptsLettersDigitsPeriodsHyphensAndUnderscores(_ name: String) {
+    #expect(name.isWellFormedName)
+  }
+
+  @Test(arguments: [
+    "", " ", "a b", " a", "a ", "a\n", "a\tb", "a\0b", "a\u{200B}b", "a\u{00A0}b", "\u{0430}",
+    "caf\u{00E9}", "a/b", "a:b", "a,b",
+  ])
+  func refusesEverythingElse(_ name: String) {
+    #expect(!name.isWellFormedName)
   }
 }
 
@@ -236,10 +341,9 @@ struct FocusedElementReadingTests {
   }
 
   // Every element has a role, so a missing, blank or wrongly typed one is malformed. So is a
-  // subrole that is present but not a usable string.
+  // subrole that is present but not a usable string. The element is then incomplete.
   @Test(arguments: [
     (AttributeRead.absent, AttributeRead.absent),
-    (.absent, .string("AXSecureTextField")),
     (.notAString, .absent),
     (.string(""), .absent),
     (.string("  \n"), .absent),
@@ -250,19 +354,43 @@ struct FocusedElementReadingTests {
     (.string("AXTextField"), .failed),
     (.string(" AXTextField"), .absent),
     (.string("AXTextField"), .string("AXSecureTextField\n")),
+    (.string("AXTe\0xtField"), .absent),
+    (.string("AXTextField"), .string("AXSecure\nTextField")),
   ])
   func aMalformedReadingIsAFault(role: AttributeRead, subrole: AttributeRead) {
     let reading = FocusedElement.reading(role: role, subrole: subrole, owner: editor)
-    #expect(reading == .unreadable)
+    guard case .known(let element?) = reading else {
+      Issue.record("the reading holds no element")
+      return
+    }
+    #expect(!element.isComplete)
     let decision = CaptureGate.decide(conditions { $0.focusedElement = reading })
     #expect(decision.stops == everyStream(.captureFault))
   }
 
-  @Test(arguments: [nil, "", " ", "com.example.editor "])
+  @Test(arguments: [
+    nil, "", " ", "com.example.editor ", "com.apple.Pass\0words", "com.example.edi tor",
+  ])
   func anOwnerThatIsMissingOrMalformedIsAFault(_ owner: String?) {
     let reading = FocusedElement.reading(
       role: .string("AXTextField"), subrole: .absent, owner: owner)
-    #expect(reading == .unreadable)
+    let decision = CaptureGate.decide(conditions { $0.focusedElement = reading })
+    #expect(decision.stops == everyStream(.captureFault))
+  }
+
+  // What the reads did return is kept, so a failed read beside it cannot hide a privacy stop.
+  @Test func aFailedReadBesideAKnownStopReportsTheKnownStop() {
+    let secure = FocusedElement.reading(
+      role: .string("AXTextField"), subrole: .string("AXSecureTextField"), owner: nil)
+    #expect(
+      CaptureGate.decide(conditions { $0.focusedElement = secure }).shared == .secureTextField)
+    let roleFailed = FocusedElement.reading(
+      role: .failed, subrole: .string("AXSecureTextField"), owner: editor)
+    #expect(
+      CaptureGate.decide(conditions { $0.focusedElement = roleFailed }).shared == .secureTextField)
+    let excluded = FocusedElement.reading(
+      role: .string("AXTextField"), subrole: .failed, owner: "com.apple.Passwords")
+    #expect(CaptureGate.decide(conditions { $0.focusedElement = excluded }).shared == .excludedApp)
   }
 
   @Test func theOwnerIsKeptWithTheElement() {
@@ -306,7 +434,7 @@ struct ExclusionListTests {
   }
 
   @Test func matchesOnlyWholeParts() {
-    let custom = ExclusionList(adding: ["com.example.app"])
+    let custom = exclusions(adding: ["com.example.app"])
     #expect(custom.excludes("com.example.app"))
     #expect(custom.excludes("com.example.app.helper"))
     #expect(!custom.excludes("com.example.application"))
@@ -315,7 +443,7 @@ struct ExclusionListTests {
   }
 
   @Test func trimsUserEntriesAndIgnoresBlankOnes() {
-    let custom = ExclusionList(adding: ["  com.example.app\n", "", "   "])
+    let custom = exclusions(adding: ["  com.example.app\n", "", "   "])
     #expect(custom.excludes("com.example.app"))
     #expect(!custom.excludes(""))
     #expect(!custom.excludes("com.example.other"))
@@ -339,11 +467,25 @@ struct ExclusionListTests {
   @Test(arguments: [
     "com.keepassium.ios", "com.keepassium.intune", "app.padloc", "org.keepassx.keepassx",
     "password.gorilla", "com.agilebits.onepassword4", "com.agilebits.onepassword-osx",
+    "com.callpod.keepermac.lite", "com.mseven.msecuremac",
+    "com.nordpass.safari.app.password.manager", "com.app77.pwsafemac", "com.ascendo.DataVaultMac",
+    "com.onekeepass", "design.codeux.authpass", "com.iliumsoft.eWallet.mac", "be.kyuran.kypass-mac",
   ])
   func eachLaterPasswordManagerStopsEveryStream(_ id: String) {
     #expect(list.excludes(id))
-    let decision = CaptureGate.decide(conditions { $0.frontmostApp = .known(id) })
-    #expect(decision.stops == everyStream(.excludedApp))
+    let frontmost = CaptureGate.decide(conditions { $0.frontmostApp = .known(id) })
+    #expect(frontmost.stops == everyStream(.excludedApp))
+    let owner = CaptureGate.decide(
+      conditions {
+        $0.focusedElement = .known(FocusedElement(role: "AXTextField", subrole: nil, owner: id))
+      })
+    #expect(owner.stops == everyStream(.excludedApp))
+  }
+
+  // Every default must be a name the gate can compare, or `adding` would refuse it.
+  @Test func everyDefaultIsAWellFormedName() {
+    let malformed = ExclusionList.defaults.filter { !$0.isWellFormedName }
+    #expect(malformed.isEmpty)
   }
 
   @Test func defaultsAreDistinctWhateverTheirCase() {

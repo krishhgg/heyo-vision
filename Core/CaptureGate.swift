@@ -22,28 +22,30 @@ public enum Reading<Value: Equatable & Sendable>: Equatable, Sendable {
 }
 
 extension Reading where Value == String {
-  /// A malformed bundle ID reads as unreadable. A blank one cannot be named by any exclusion, and a
-  /// bundle ID never holds whitespace, so one with whitespace at either end is malformed too.
+  /// A malformed bundle ID reads as unreadable, because no exclusion can be checked against it.
   var checkedBundleID: Reading<String> {
     if case .known(let id) = self, !id.isWellFormedName { return .unreadable }
     return self
   }
 }
 
-extension Reading where Value == FocusedElement? {
-  /// A malformed element reads as unreadable, whoever made it.
-  var checkedElement: Reading<FocusedElement?> {
-    if case .known(let element?) = self, !element.isWellFormed { return .unreadable }
-    return self
-  }
-}
-
 extension String {
-  /// Whether the string is not blank and has no whitespace at either end. Bundle IDs, roles and
-  /// subroles never do.
+  /// Whether the string is a name the gate can compare: at least one character, and only ASCII
+  /// letters, digits, periods, hyphens and underscores. Accessibility roles and subroles are
+  /// such names, and so is nearly every bundle ID. Whitespace, control characters and letters
+  /// from other scripts could make two different names look or compare alike, so a name with
+  /// any of them is malformed.
   var isWellFormedName: Bool {
-    guard let first, let last else { return false }
-    return !first.isWhitespace && !last.isWhitespace
+    !isEmpty
+      && utf8.allSatisfy { byte in
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+          UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "-"),
+          UInt8(ascii: "_"):
+          true
+        default: false
+        }
+      }
   }
 }
 
@@ -61,33 +63,50 @@ public enum AttributeRead: Equatable, Sendable {
   case failed
 }
 
-/// The role and subrole of the focused Accessibility element, and the app that owns it. The app
-/// reads nothing else from the element.
+/// What the app read of the focused Accessibility element: its role, its subrole and the app
+/// that owns it. The app reads nothing else from the element.
 ///
-/// Outside `Core` the only way to make one is `reading(role:subrole:owner:)`, which refuses a
-/// malformed element, and the properties cannot change. The gate checks every element again.
+/// A part that could not be read is nil and makes the element incomplete. The gate stops on an
+/// incomplete element, but first it reports what the parts it has show, so a secure text field
+/// or an excluded owner is logged as such even when another read failed.
+///
+/// Outside `Core` the only way to make one is `reading(role:subrole:owner:)`, and the properties
+/// cannot change. The gate checks every element again.
 public struct FocusedElement: Equatable, Sendable {
   public static let secureTextField = "AXSecureTextField"
 
-  /// Every Accessibility element has a role, so a reading without one is malformed.
-  public let role: String
+  /// Every Accessibility element has a role, so nil means the role could not be read.
+  public let role: String?
+  /// Nil when the element has no subrole, which is normal, or when its read failed.
   public let subrole: String?
-  /// The bundle ID of the app whose process owns the element. It can differ from the frontmost
-  /// app, as for a floating panel.
-  public let owner: String
+  /// The bundle ID of the app whose process owns the element, or nil when it could not be found.
+  /// It can differ from the frontmost app, as for a floating panel.
+  public let owner: String?
+  /// False when the subrole read failed, which nil alone cannot say.
+  let subroleWasRead: Bool
 
   /// Makes an element without any check. `reading(role:subrole:owner:)` is the checked way.
-  init(role: String, subrole: String?, owner: String) {
+  init(role: String?, subrole: String?, owner: String?, subroleWasRead: Bool = true) {
     self.role = role
     self.subrole = subrole
     self.owner = owner
+    self.subroleWasRead = subroleWasRead
   }
 
-  /// A role that is not blank, a subrole that is absent or not blank, and an owner that is not
-  /// blank, none of them with whitespace at either end.
-  var isWellFormed: Bool {
-    role.isWellFormedName && (subrole?.isWellFormedName ?? true) && owner.isWellFormedName
+  /// The element with every malformed part removed, so that nothing compares against a name the
+  /// gate cannot trust.
+  var checked: FocusedElement {
+    let role = role.flatMap { $0.isWellFormedName ? $0 : nil }
+    let owner = owner.flatMap { $0.isWellFormedName ? $0 : nil }
+    let subroleIsUsable = subrole?.isWellFormedName ?? true
+    return FocusedElement(
+      role: role, subrole: subroleIsUsable ? subrole : nil, owner: owner,
+      subroleWasRead: subroleWasRead && subroleIsUsable)
   }
+
+  /// Whether the role, the subrole and the owner were all read. Only a checked element answers
+  /// this for malformed parts.
+  var isComplete: Bool { role != nil && owner != nil && subroleWasRead }
 
   /// A password field has the subrole `AXSecureTextField`. The role is checked too, so an app
   /// that puts the name in the wrong attribute still stops capture.
@@ -99,20 +118,21 @@ public struct FocusedElement: Equatable, Sendable {
   /// element, into a reading of the focused element. `owner` is nil when it could not be found.
   ///
   /// The role must be a string. The subrole may be absent, and when it is there it must be a
-  /// string. Each string, and the owner, must not be blank or have whitespace at either end.
-  /// Anything else is malformed and reads as unreadable, which stops capture as a fault.
+  /// string. Each string, and the owner, must be a well-formed name. A part that is anything else
+  /// is left out, and the element is incomplete, which stops capture as a fault unless the other
+  /// parts show a secure text field or an excluded owner.
   public static func reading(role: AttributeRead, subrole: AttributeRead, owner: String?)
     -> Reading<FocusedElement?>
   {
     if role == .permissionMissing || subrole == .permissionMissing { return .permissionMissing }
-    guard case .string(let role) = role, let owner else { return .unreadable }
-    let element: FocusedElement
-    switch subrole {
-    case .absent: element = FocusedElement(role: role, subrole: nil, owner: owner)
-    case .string(let subrole): element = FocusedElement(role: role, subrole: subrole, owner: owner)
-    default: return .unreadable
-    }
-    return element.isWellFormed ? .known(element) : .unreadable
+    let roleName: String? = if case .string(let name) = role { name } else { nil }
+    let element =
+      switch subrole {
+      case .absent: FocusedElement(role: roleName, subrole: nil, owner: owner)
+      case .string(let name): FocusedElement(role: roleName, subrole: name, owner: owner)
+      default: FocusedElement(role: roleName, subrole: nil, owner: owner, subroleWasRead: false)
+      }
+    return .known(element.checked)
   }
 }
 
@@ -137,7 +157,7 @@ public enum StreamAvailability: Equatable, Sendable {
 /// starts with no availability, so a condition that nobody filled in stops capture.
 public struct CaptureConditions: Equatable, Sendable {
   /// The frontmost app's bundle ID. No frontmost app, an app without a bundle ID, and an ID that
-  /// is blank or has whitespace at either end are all unreadable.
+  /// is not a well-formed name are all unreadable.
   public var frontmostApp: Reading<String>
   /// The default exclusions apply even when this is not known, because only the user's own entries
   /// can be unreadable.
@@ -196,7 +216,10 @@ public enum CaptureGate {
       if let shared {
         stops[stream] = shared
       } else if let availability = conditions.streams[stream] {
-        stops[stream] = availability.stop
+        // Only gaze uses the camera, so the camera reason on another stream is a mistake by the
+        // caller. The stream still stops, with a reason that does not mislead.
+        let misplaced = availability == .cameraInUse && stream != .gaze
+        stops[stream] = misplaced ? .captureFault : availability.stop
       } else {
         stops[stream] = .unconfirmed
       }
@@ -206,20 +229,25 @@ public enum CaptureGate {
 
   private static func sharedStop(_ conditions: CaptureConditions) -> CaptureGap.Reason? {
     let app = conditions.frontmostApp.checkedBundleID
-    let focused = conditions.focusedElement.checkedElement
+    // What the focused element shows is used even when the element is incomplete, and what it
+    // lacks is counted as a failed read below.
+    var element: FocusedElement?
+    var focusUnread = conditions.focusedElement.unknownReason
+    if case .known(let read?) = conditions.focusedElement {
+      element = read.checked
+      if element?.isComplete == false { focusUnread = .captureFault }
+    }
     let exclusions =
       if case .known(let list) = conditions.exclusions { list } else { ExclusionList() }
     if conditions.paused { return .userPaused }
     if conditions.asleep { return .sleep }
     if conditions.screenLocked == .known(true) { return .screenLocked }
     if case .known(let id) = app, exclusions.excludes(id) { return .excludedApp }
-    if case .known(let element?) = focused, exclusions.excludes(element.owner) {
-      return .excludedApp
-    }
-    if case .known(let element?) = focused, element.isSecureTextField { return .secureTextField }
+    if let owner = element?.owner, exclusions.excludes(owner) { return .excludedApp }
+    if element?.isSecureTextField == true { return .secureTextField }
     if conditions.secureInput == .known(true) { return .secureInput }
     let unread = [
-      app.unknownReason, conditions.exclusions.unknownReason, focused.unknownReason,
+      app.unknownReason, conditions.exclusions.unknownReason, focusUnread,
       conditions.secureInput.unknownReason, conditions.screenLocked.unknownReason,
     ]
     let order: [CaptureGap.Reason] = [.permissionMissing, .captureFault, .unconfirmed]

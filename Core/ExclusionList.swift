@@ -7,7 +7,8 @@ import Foundation
 /// followed by a dot, so a password manager's helpers, such as `com.bitwarden.desktop.helper`,
 /// are covered too.
 public struct ExclusionList: Equatable, Sendable {
-  /// Passwords, Keychain Access, Notification Center and common password managers.
+  /// Passwords, Keychain Access, Notification Center and the password managers whose Mac bundle
+  /// IDs are known. No list of them can be complete, so the user can add more.
   public static let defaults = [
     "com.apple.Passwords",
     "com.apple.keychainaccess",
@@ -47,16 +48,45 @@ public struct ExclusionList: Equatable, Sendable {
     "com.dswiss.securesafe.sync",  // SecureSafe
     "app.padloc",  // Padloc
     "password.gorilla",  // Password Gorilla
+    "com.callpod.keepermac.lite",  // Keeper from the Mac App Store
+    "com.mseven.msecuremac",  // mSecure
+    "com.nordpass.safari.app.password.manager",  // NordPass from the Mac App Store
+    "com.app77.pwsafemac",  // pwSafe
+    "com.ascendo.DataVaultMac",  // DataVault
+    "com.onekeepass",  // OneKeePass
+    "design.codeux.authpass",  // AuthPass
+    "com.iliumsoft.eWallet.mac",  // eWallet
+    "be.kyuran.kypass-mac",  // KyPass
   ]
 
   private let ids: Set<String>
 
-  /// The default list plus the user's own entries. Blank entries are ignored.
-  public init(adding userEntries: [String] = []) {
-    let entries = (Self.defaults + userEntries).map {
-      $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  /// The default list alone.
+  public init() { ids = Set(Self.defaults.map { $0.lowercased() }) }
+
+  private init(ids: Set<String>) { self.ids = ids }
+
+  /// The default list plus the user's own entries. An entry is trimmed of whitespace at either
+  /// end, and a blank one is ignored. An entry that is then not a well-formed name could never
+  /// match the app the user meant, so the whole list is unreadable and capture stops.
+  public static func adding(_ userEntries: [String]) -> Reading<ExclusionList> {
+    var ids = ExclusionList().ids
+    for entry in userEntries {
+      let name = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+      if name.isEmpty { continue }
+      guard name.isWellFormedName else { return .unreadable }
+      ids.insert(name.lowercased())
     }
-    ids = Set(entries.filter { !$0.isEmpty })
+    return .known(ExclusionList(ids: ids))
+  }
+
+  /// The user's entries from the value saved for them. No saved value means no entries. A value
+  /// that is not a list of strings is unreadable, so a damaged setting stops capture instead of
+  /// dropping the user's own exclusions.
+  public static func savedEntries(_ value: Any?) -> Reading<[String]> {
+    guard let value else { return .known([]) }
+    guard let entries = value as? [String] else { return .unreadable }
+    return .known(entries)
   }
 
   public func excludes(_ bundleID: String) -> Bool {
