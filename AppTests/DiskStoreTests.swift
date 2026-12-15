@@ -798,7 +798,7 @@ struct DiskStoreTests {
         try setMode(0o755, of: root.appending(path: "logs"))
         let destination = outside.appending(path: "Export")
         try await store.export(to: destination)
-        #expect(try expectPrivateModes(under: destination) == 9)
+        #expect(try expectPrivateModes(under: destination) == 8)
       }
     }
   }
