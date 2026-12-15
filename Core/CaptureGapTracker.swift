@@ -63,8 +63,9 @@ public struct CaptureGapTracker: Equatable, Sendable {
   /// that waits. A stream that the previous decision allowed and whose `validUntil` this one came
   /// at or after first stops as `unconfirmed`, at the host time the decision gives for it, when
   /// that is before the decision's own. That moment takes a wall clock counted forward on the
-  /// host clock from the newest decision applied in the same boot, and never past `date`. When
-  /// there is none, the wall clock is counted back from `date`.
+  /// host clock from the newest decision applied in the same boot or the last flush in it,
+  /// whichever is later, and never past `date`. When there is neither, the wall clock is counted
+  /// back from `date`.
   ///
   /// A decision whose clock sample failed gives a host time that is late by any time the Mac
   /// slept since the last time the gate counted. So it waits, and returns nothing, until a
@@ -91,8 +92,8 @@ public struct CaptureGapTracker: Equatable, Sendable {
   }
 
   /// Places the waiting decisions in order. `host` is the host time of a later moment in `boot`,
-  /// and `read` its continuous read. A flush gives no read, and then a failed decision in `boot`
-  /// is placed at its host time or at `host`, whichever is earlier.
+  /// and `read` its continuous read. A flush supplies no continuous read. It caps each failed
+  /// estimate in `boot` at the flush time before `place` applies its lower bounds.
   private mutating func settle(boot: UUID, host: MonotonicTime, read: Int64?) -> [CaptureGap] {
     let held = waiting
     waiting = []
@@ -109,8 +110,9 @@ public struct CaptureGapTracker: Equatable, Sendable {
     return closed
   }
 
-  /// Applies `decision` with its own moment at `moment`, or at zero, the newest decision applied
-  /// in the same boot or the last flush in it when one of those is later.
+  /// Applies `decision` with its own moment at `moment`, or at a lower bound when that is later.
+  /// The lower bound is zero, the newest decision applied in the same boot or the last flush in
+  /// it, whichever is latest.
   private mutating func place(_ decision: GateDecision, date: Date, at moment: MonotonicTime)
     -> [CaptureGap]
   {
@@ -118,25 +120,33 @@ public struct CaptureGapTracker: Equatable, Sendable {
     let known = latest.flatMap { $0.boot == boot ? $0 : nil }
     if known != nil, let applied, decision.serial <= applied { return [] }
     applied = decision.serial
-    let last = known ?? flushed.flatMap { $0.boot == boot ? $0 : nil }
-    let moment = max(moment, last?.monotonic ?? MonotonicTime(nanoseconds: 0))
+    let last = [known, flushed].compactMap { $0 }.filter { $0.boot == boot }
+      .max { $0.monotonic < $1.monotonic }
+    let zero = MonotonicTime(nanoseconds: 0)
+    let bound = max(last?.monotonic ?? zero, zero)
+    let moment = max(moment, bound)
     func at(_ start: MonotonicTime) -> RecordTime {
       var wall = date.addingTimeInterval(-Double(moment.nanoseconds - start.nanoseconds) / 1e9)
       if let last {
         // In whole milliseconds, which a record keeps exactly, so counting forward loses nothing.
+        // A bound before boot is not a time the app gave a record, so the count can overflow.
         let base = (last.date.timeIntervalSinceReferenceDate * 1000).rounded()
-        let ahead = Double((start.nanoseconds - last.monotonic.nanoseconds) / 1_000_000)
+        let (passed, overflow) = start.nanoseconds.subtractingReportingOverflow(
+          last.monotonic.nanoseconds)
+        let ahead = Double((overflow ? Int64.max : passed) / 1_000_000)
         wall = min(date, Date(timeIntervalSinceReferenceDate: (base + ahead) / 1000))
       }
       return RecordTime(boot: boot, monotonic: start, date: wall)
     }
     var closed: [CaptureGap] = []
     var stops = known == nil ? [:] : open.mapValues(\.reason)
-    let back = host.nanoseconds - moment.nanoseconds
-    let zero = MonotonicTime(nanoseconds: 0)
-    let floor = max(decision.lapseFloor ?? zero, last?.monotonic ?? zero)
-    let lapses = decision.lapses
-      .mapValues { max(MonotonicTime(nanoseconds: $0.nanoseconds - back), floor) }
+    let floor = max(decision.lapseFloor ?? zero, bound)
+    // A lapse keeps its distance before the decision. One that is not before it is left out.
+    let lapses = decision.lapses.filter { $0.value < host }
+      .mapValues { lapse in
+        let before = host.nanoseconds - lapse.nanoseconds
+        return max(MonotonicTime(nanoseconds: moment.nanoseconds - before), floor)
+      }
       .filter { $0.value < moment }.sorted { $0.value < $1.value }
     for (stream, start) in lapses {
       stops[stream] = stops[stream] ?? .unconfirmed
