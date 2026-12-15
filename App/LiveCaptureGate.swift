@@ -37,7 +37,6 @@ final class LiveCaptureGate {
   @ObservationIgnored private var exclusionEntries: Reading<[String]>?
   @ObservationIgnored private var exclusions: Reading<ExclusionList> = .unconfirmed
   @ObservationIgnored private var readingFocus = false
-  @ObservationIgnored private var slept: Int64 = 0
   @ObservationIgnored private var focusObserver: FocusChangeObserver!
   @ObservationIgnored private var observers: [any NSObjectProtocol] = []
   @ObservationIgnored private var loops: [Task<Void, Never>] = []
@@ -91,8 +90,7 @@ final class LiveCaptureGate {
   private func refresh(readingSession: Bool = false) -> CaptureDecision {
     let start = NSWorkspace.shared.frontmostApplication?.processIdentifier
     focusObserver.follow(start)
-    let sessionStart = now()
-    if readingSession || readings.sessionIsDue(at: sessionStart) {
+    if let sessionStart = now(), readingSession || readings.sessionIsDue(at: sessionStart) {
       readings.recordSession(Self.readSession(), at: sessionStart)
     }
     let exclusions = currentExclusions()
@@ -125,7 +123,8 @@ final class LiveCaptureGate {
     Task {
       defer { readingFocus = false }
       for _ in 0..<Self.focusAttempts {
-        let ticket = readings.startFocusRead(frontmostApp: Self.frontmostApp(), at: now())
+        guard let start = now() else { break }
+        let ticket = readings.startFocusRead(frontmostApp: Self.frontmostApp(), at: start)
         let result = await FocusedElementReader.read()
         if readings.finishFocusRead(ticket, result) { break }
       }
@@ -133,30 +132,29 @@ final class LiveCaptureGate {
     }
   }
 
-  /// Polls the permissions off the main actor.
+  /// Polls the permissions off the main actor. With no usable time the poll does not start.
   private func pollPermissions() async {
-    let ticket = readings.startPermissionRead(at: now())
+    guard let start = now() else { return }
+    let ticket = readings.startPermissionRead(at: start)
     readings.finishPermissionRead(ticket, await PermissionReader.read())
     refresh()
   }
 
   /// The gate's clock, which keeps counting while the Mac sleeps, with the time slept measured
   /// between two reads of the clock that stops during sleep. When the reads are too far apart
-  /// every time, the last time slept is kept, so no wake is seen until a later measurement.
-  private func now() -> GateTime {
-    var continuous: UInt64 = 0
+  /// every time, there is no usable time, and the result is nil.
+  private func now() -> GateTime? {
     for _ in 0..<Self.clockAttempts {
       let before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-      continuous = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+      let continuous = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
       let after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
       if let time = GateTime(
         boot: boot, continuous: continuous, uptimeBefore: before, uptimeAfter: after)
       {
-        slept = time.sleptNanoseconds
         return time
       }
     }
-    return GateTime(boot: boot, nanoseconds: Int64(continuous), sleptNanoseconds: slept)
+    return nil
   }
 
   /// The defaults with the user's saved entries. A saved value that is not a list of strings, or

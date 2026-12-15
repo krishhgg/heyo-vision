@@ -84,7 +84,7 @@ extension GateReadings {
 
   /// Decides with `conditions` at `time` and checks the stop that covers every stream.
   fileprivate mutating func expect(
-    _ reason: CaptureGap.Reason?, _ conditions: LiveConditions = live(), at time: GateTime,
+    _ reason: CaptureGap.Reason?, _ conditions: LiveConditions = live(), at time: GateTime?,
     sourceLocation: SourceLocation = #_sourceLocation
   ) {
     let decision = decide(conditions, at: time)
@@ -819,6 +819,20 @@ struct GateReadingsTests {
     readings.expect(.unconfirmed, live { $0.frontmostProcessIDs = [2, 2, 2] }, at: ms(11))
     readings.read(at: ms(12))
     readings.expect(nil, live { $0.frontmostProcessIDs = [2, 2, 2] }, at: ms(13))
+  }
+
+  // With no usable time no reading can be aged, so every stream stops as a fault until a
+  // measurement succeeds. A stop that needs no time still comes first.
+  @Test func withNoUsableTimeEveryStreamStopsAsAFault() {
+    var readings = ready()
+    readings.expect(.captureFault, at: nil)
+    readings.expect(.userPaused, live { $0.paused = true }, at: nil)
+    readings.note(.locked, at: nil)
+    readings.expect(.screenLocked, at: nil)
+    readings.note(.unlocked, at: nil)
+    readings.expect(.captureFault, at: nil)
+    readings.readAll(at: ms(10))
+    readings.expect(nil, at: ms(11))
   }
 
   @Test func eachIntervalLeavesRoomBeforeItsReadingExpires() {
