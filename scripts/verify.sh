@@ -38,16 +38,19 @@ command -v lsof >/dev/null || { echo "verify needs lsof to watch the app's socke
 LSOF=lsof
 command -v uuidgen >/dev/null || { echo "verify needs uuidgen to name each run" >&2; exit 2; }
 
-# Evidence and work files go beneath .local/verify/, which git ignores. The shared lock lives in
-# /tmp. The folder must not lead elsewhere through a symlink, and the app refuses any path
-# outside it.
+# Evidence and work files go beneath .local/verify/, which git ignores. The folder must not lead
+# elsewhere through a symlink, and the app refuses any path outside it.
 VERIFY=$ROOT/.local/verify
 mkdir -p "$VERIFY" || { echo "cannot make $VERIFY" >&2; exit 2; }
 [ "$(cd -P "$VERIFY" && pwd)" = "$VERIFY" ] || { echo "$VERIFY leads elsewhere" >&2; exit 2; }
 
-# One run at a time, because the Mac has one camera and the app one bundle identifier. The kernel
+# One run at a time, because the Mac has one camera and the app one bundle identifier. The lock
+# file lives in the user's own temporary folder, which every checkout shares and no other user
+# can write to, and it is opened for appending, so opening it never empties a file. The kernel
 # drops the lock when this shell exits, however it exits.
-exec 9>"/tmp/$BUNDLE_ID.verify.lock"
+LOCKS=$(getconf DARWIN_USER_TEMP_DIR) && [ -d "$LOCKS" ] \
+  || { echo "cannot find the user's temporary folder" >&2; exit 2; }
+exec 9>>"${LOCKS%/}/$BUNDLE_ID.verify.lock"
 if ! lockf -s -t 0 9; then
   echo "waiting for another verify run to finish" >&2
   lockf -s -t 300 9 || { echo "another verify run still holds the lock" >&2; exit 2; }
