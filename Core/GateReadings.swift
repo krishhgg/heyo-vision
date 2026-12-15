@@ -191,6 +191,14 @@ public struct GateReadings: Sendable {
   /// What the session was last shown or told to be. A reading that differs is a transition. A
   /// reading that cannot show the console does not set it to unlocked.
   private var lastSession: SessionState?
+  /// The exclusions of the last decision, which a focus result is checked against.
+  private var lastExclusions: Reading<ExclusionList> = .unconfirmed
+  /// Each stream's stop counter, which survives a new boot.
+  private var counters: [CaptureStream: Int] = [:]
+  /// The host time each stream's allowed span began at, while the span is open.
+  private var allowedSince: [CaptureStream: MonotonicTime] = [:]
+  /// The last decision, whose `validUntil` the next one is compared with.
+  private var previous: GateDecision?
 
   public init() {}
 
@@ -208,11 +216,14 @@ public struct GateReadings: Sendable {
 
   /// Keeps the result of the read that `ticket` started, unless a transition came after the read
   /// started, a read that started later has already finished, or the read started at a time that
-  /// was not usable or was before the newest one. Returns whether it was kept.
+  /// was not usable or was before the newest one. Returns whether it was kept. A result that
+  /// shows a stop of its own, under the last decision's exclusions, or is not known ends every
+  /// allowed span, whether or not it is kept.
   @discardableResult
   public mutating func finishFocusRead(_ ticket: FocusTicket, _ result: Reading<FocusedElement?>)
     -> Bool
   {
+    if result.showsStop(lastExclusions) { end() }
     guard ticket.counts, ticket.epoch == epoch, ticket.serial > focus?.ticket.serial ?? 0 else {
       return false
     }
@@ -230,11 +241,13 @@ public struct GateReadings: Sendable {
 
   /// Keeps the result of the poll that `ticket` started, unless every reading was discarded, a
   /// poll that started later has already finished, or the poll started at a time that was not
-  /// usable or was before the newest one. Returns whether it was kept.
+  /// usable or was before the newest one. Returns whether it was kept. A polled stream that the
+  /// result does not show as available has its allowed span ended, whether or not it is kept.
   @discardableResult
   public mutating func finishPermissionRead(
     _ ticket: PermissionTicket, _ result: [CaptureStream: StreamAvailability]
   ) -> Bool {
+    end(CaptureStream.allCases.filter { $0 != .focusedElement && result[$0] != .available })
     guard ticket.counts, ticket.epoch == permissionEpoch, ticket.serial > permissionSerial else {
       return false
     }
@@ -259,13 +272,15 @@ public struct GateReadings: Sendable {
   /// it does not set the console reading, so it neither replaces a newer reading or notice nor
   /// puts off the next read. Its result is still compared with what the session was last shown or
   /// told to be. A difference discards the focus reading, and a result other than unlocked sets
-  /// `lastSession`. Returns whether the read was current.
+  /// `lastSession`. Returns whether the read was current. A result other than unlocked ends every
+  /// allowed span, whether or not the read was current.
   @discardableResult
   public mutating func finishSessionRead(
     _ ticket: SessionTicket, _ observation: SessionObservation?
   ) -> Bool {
     let state = observation?.state ?? .unreadable
     let current = ticket.counts && ticket.epoch == sessionEpoch && ticket.serial > sessionSerial
+    if state != .unlocked { end() }
     if state != lastSession { discardFocus() }
     if current || state != .unlocked { lastSession = state }
     switch state {
@@ -326,21 +341,89 @@ public struct GateReadings: Sendable {
   }
 
   /// Decides at `time` from the readings that still count and the conditions read just now.
-  public mutating func decide(_ live: LiveConditions, at time: GateTime) -> CaptureDecision {
+  public mutating func decide(_ live: LiveConditions, at time: GateTime) -> GateDecision {
     observe(time)
-    return conclude(live, at: time, clockFault: false)
+    let now = time.boot == latest?.boot ? time.nanoseconds : nil
+    return record(conclude(live, at: time, clockFault: false), at: time, now: now)
   }
 
   /// Decides when the clock sample for this decision failed, from the one continuous clock read
-  /// that the sample took. No reading that needs a time counts, and once no sample has succeeded
-  /// for `maximumAge`, the missing lock reading is a fault.
+  /// that the sample took. No reading that needs a time counts, so every stream stops, and once
+  /// no sample has succeeded for `maximumAge`, the missing lock reading is a fault. The read
+  /// stands for the decision's time in the comparison with the previous decision's `validUntil`.
   public mutating func decide(_ live: LiveConditions, clockFailedAt continuous: UInt64)
-    -> CaptureDecision
+    -> GateDecision
   {
     if latest == nil, firstFailure == nil { firstFailure = continuous }
     let since = latest.map { UInt64($0.nanoseconds) } ?? firstFailure ?? continuous
     let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
-    return conclude(live, at: nil, clockFault: fault)
+    let answer = conclude(live, at: nil, clockFault: fault)
+    return record(answer, at: nil, now: Int64(clamping: continuous))
+  }
+
+  /// Takes the conditions a refresh pass read before its clock sample failed, when the app
+  /// retries the sample instead of deciding. A change they show since the last decision is a
+  /// transition, as in `decide`. A stream they would stop, judged at the previous time the gate
+  /// was given, has its allowed span ended, so a retry that succeeds can allow it only with a new
+  /// counter and `allowedSince`.
+  public mutating func noteClockRetry(_ live: LiveConditions) {
+    let answer = conclude(live, at: latest, clockFault: false)
+    end(CaptureStream.allCases.filter { !answer.allows($0) })
+  }
+
+  /// Applies the stop counter's rules to `answer`, made at `time`. `now` is the decision's time on
+  /// the clock that runs through sleep, or the continuous read of a failed sample, and nil for a
+  /// time from another boot. The newest time stands in when it is later. A stream whose previous
+  /// decision's `validUntil` is not after that has its span ended first, and so does every stream
+  /// `answer` stops.
+  private mutating func record(_ answer: CaptureDecision, at time: GateTime?, now: Int64?)
+    -> GateDecision
+  {
+    let reached = max(now ?? 0, newest?.time ?? 0)
+    var lapses: [CaptureStream: MonotonicTime] = [:]
+    var spans: [CaptureStream: StreamSpan] = [:]
+    for stream in CaptureStream.allCases {
+      if let newest, let made = previous?.host, let until = previous?.spans[stream]?.validUntil,
+        reached >= until
+      {
+        end([stream])
+        let start = newest.host - max(0, newest.time - until)
+        lapses[stream] = MonotonicTime(nanoseconds: max(made.nanoseconds, start))
+      }
+      var validUntil: Int64?
+      if answer.allows(stream), let newest {
+        allowedSince[stream] = allowedSince[stream] ?? MonotonicTime(nanoseconds: newest.host)
+        validUntil = expiry(of: stream)
+      } else {
+        end([stream])
+      }
+      spans[stream] = StreamSpan(
+        counter: counters[stream] ?? 0, allowedSince: allowedSince[stream], validUntil: validUntil)
+    }
+    serial += 1
+    let decision = GateDecision(
+      answer: answer, time: time, boot: latest?.boot,
+      host: newest.map { MonotonicTime(nanoseconds: $0.host) }, spans: spans, lapses: lapses,
+      serial: serial)
+    previous = decision
+    return decision
+  }
+
+  /// When the earliest reading that an allowed `stream` used stops counting: the focus and lock
+  /// readings, and the permission poll for a stream that needs one.
+  private func expiry(of stream: CaptureStream) -> Int64? {
+    func limit(_ start: GateTime, _ age: Duration) -> Int64 {
+      let (sum, overflow) = start.nanoseconds.addingReportingOverflow(age.nanoseconds)
+      return overflow ? .max : sum
+    }
+    guard let focus, let offConsole else { return nil }
+    var until = min(
+      limit(focus.ticket.started, Self.maximumAge), limit(offConsole.started, Self.maximumAge))
+    if stream != .focusedElement {
+      guard let permissions else { return nil }
+      until = min(until, limit(permissions.started, Self.permissionMaximumAge))
+    }
+    return until
   }
 
   /// A change of frontmost app, of Accessibility trust, of focus observation or of the pause
@@ -349,6 +432,7 @@ public struct GateReadings: Sendable {
     -> CaptureDecision
   {
     let app = live.frontmostApp.checkedBundleID
+    lastExclusions = live.exclusions
     let changes = [
       Self.changed(&lastApp, to: app), Self.changed(&lastTrusted, to: live.accessibilityTrusted),
       Self.changed(&lastObservation, to: live.focusObservation),
@@ -432,10 +516,11 @@ public struct GateReadings: Sendable {
     }
     defer { latest = time }
     if let latest, latest.boot != time.boot {
-      let kept = (epoch + 1, permissionEpoch + 1, sessionEpoch + 1, serial)
+      end()
+      let kept = (epoch + 1, permissionEpoch + 1, sessionEpoch + 1, serial, counters)
       let left = leftBoots.union([latest.boot])
       self = GateReadings()
-      (epoch, permissionEpoch, sessionEpoch, serial) = kept
+      (epoch, permissionEpoch, sessionEpoch, serial, counters) = kept
       leftBoots = left
     }
     let host = time.nanoseconds - time.sleptNanoseconds
@@ -477,9 +562,28 @@ public struct GateReadings: Sendable {
     sessionEpoch += 1
   }
 
+  /// Discarding the focus reading stops every stream until the next read, so it ends every
+  /// allowed span.
   private mutating func discardFocus() {
     focus = nil
     epoch += 1
+    end()
+  }
+
+  /// Ends the allowed span of each of `streams` that has one, which advances its counter.
+  private mutating func end(_ streams: [CaptureStream] = CaptureStream.allCases) {
+    for stream in streams where allowedSince.removeValue(forKey: stream) != nil {
+      counters[stream, default: 0] += 1
+    }
+  }
+}
+
+extension Reading where Value == FocusedElement? {
+  /// Whether a focus result stops capture whatever its age: it is not known, or the element
+  /// shows a stop of its own.
+  fileprivate func showsStop(_ exclusions: Reading<ExclusionList>) -> Bool {
+    guard case .known(let element) = self else { return true }
+    return element?.showsStop(exclusions) == true
   }
 }
 
