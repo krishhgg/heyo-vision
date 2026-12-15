@@ -932,6 +932,16 @@ struct GateReadingsTests {
     readings.expect(.unconfirmed, at: ms(1_011, slept: 6))
     readings.readAll(at: ms(1_012, slept: 6))
     readings.expect(nil, at: ms(1_013, slept: 6))
+    // A lock notice at host time 1,020 ms. The next times are later on the continuous clock and
+    // earlier on the host clock, so a reading at one of them does not confirm the notice.
+    var noticed = ready(at: ms(1_020))
+    noticed.note(.locked, at: ms(1_020))
+    noticed.expect(.screenLocked, at: ms(1_021, slept: 6))
+    noticed.recordSession(locked, at: ms(1_022, slept: 6))
+    noticed.readAll(at: ms(1_023, slept: 6))
+    noticed.expect(.screenLocked, at: ms(1_024, slept: 6))
+    noticed.readAll(at: ms(1_030, slept: 6))
+    noticed.expect(.screenLocked, at: ms(1_031, slept: 6))
   }
 
   // A session reading whose time slept shrank is a bad measurement. It can show a lock, and it

@@ -155,8 +155,9 @@ public struct GateReadings: Sendable {
   private var serial = 0
   /// The previous time the gate was given, which the next one is compared with.
   private var latest: GateTime?
-  /// The newest time this boot has shown. A time before it cannot confirm or end a notice.
-  private var newest: Int64?
+  /// The newest time this boot has shown on each clock. A time before either cannot confirm or
+  /// end a notice.
+  private var newest: (time: Int64, host: Int64)?
   /// The time slept at the newest time that neither went back nor shrank.
   private var usableSlept: Int64?
   /// The continuous clock read of the first failed sample, for when no sample has succeeded.
@@ -366,7 +367,7 @@ public struct GateReadings: Sendable {
   /// back, which for the host clock means the time slept grew by more than the time that passed,
   /// or when its time slept shrank by more than `measurementLimit`. That discards every reading.
   /// So does a wake. Returns whether `time` can confirm or end a notice, which takes a usable time
-  /// that is not before the newest one this boot has shown.
+  /// that is not before the newest one this boot has shown on either clock.
   @discardableResult
   private mutating func observe(_ time: GateTime) -> Bool {
     defer { latest = time }
@@ -375,8 +376,9 @@ public struct GateReadings: Sendable {
       self = GateReadings()
       (epoch, permissionEpoch, serial) = kept
     }
-    let settles = time.nanoseconds >= newest ?? time.nanoseconds
-    newest = max(newest ?? time.nanoseconds, time.nanoseconds)
+    let host = time.nanoseconds - time.sleptNanoseconds
+    let settles = newest.map { time.nanoseconds >= $0.time && host >= $0.host } ?? true
+    newest = (max(newest?.time ?? 0, time.nanoseconds), max(newest?.host ?? 0, host))
     if let latest, latest.boot == time.boot {
       let passed = time.nanoseconds - latest.nanoseconds
       let growth = time.sleptNanoseconds - latest.sleptNanoseconds
