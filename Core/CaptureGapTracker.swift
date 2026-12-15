@@ -15,6 +15,8 @@ public struct CaptureGapTracker: Equatable, Sendable {
   public private(set) var open: [CaptureStream: OpenGap] = [:]
   /// The time of the newest decision. Nil before the first decision and after a flush.
   public private(set) var latest: RecordTime?
+  /// The serial of the last `GateDecision` applied.
+  private var applied: Int?
 
   public init() {}
 
@@ -45,19 +47,25 @@ public struct CaptureGapTracker: Equatable, Sendable {
     return closed
   }
 
-  /// Applies a decision of `GateReadings` at its boot and host time, with `date` read from the
-  /// wall clock when it was made. A stream that the previous decision allowed and whose
-  /// `validUntil` this one came at or after first stops as `unconfirmed`, at the host time the
-  /// decision gives for it, when that is before the decision's own. A decision whose clock sample
-  /// failed has no host time of its own, so it is placed at the newest host time the gate had
-  /// seen. Each of these two moments takes a wall clock counted forward on the host clock from
-  /// the newest decision applied in the same boot, and never past `date`. When there is none, or
-  /// it is later than the moment, the wall clock is counted back from `date`. A decision with no
-  /// boot, made before the gate had any time, changes nothing.
+  /// Applies a decision of `GateReadings` at its boot and host time, with `date` read from the wall
+  /// clock when it was made. The last decision applied, and any the gate made before it, are
+  /// ignored until a flush or a decision from another boot. A stream that the previous decision
+  /// allowed and whose `validUntil` this one came at or after first stops as `unconfirmed`, at the
+  /// host time the decision gives for it, when that is before the decision's own. A decision whose
+  /// clock sample failed is placed at the host time it gives, which is late by any time the Mac
+  /// slept since the last time the gate counted. No moment is placed before the newest decision applied in
+  /// the same boot, so the decisions that follow a late one are placed at its moment until their
+  /// host time passes it. Each moment the tracker places takes a wall clock counted forward on the
+  /// host clock from the newest decision applied in the same boot, and never past `date`. When
+  /// there is none, the wall clock is counted back from `date`. A decision with no boot, made
+  /// before the gate had any time, changes nothing.
   public mutating func apply(_ decision: GateDecision, date: Date) -> [CaptureGap] {
     guard let boot = decision.boot, let host = decision.host else { return [] }
     let known = latest.flatMap { $0.boot == boot ? $0 : nil }
+    if known != nil, let applied, decision.serial <= applied { return [] }
+    applied = decision.serial
     func at(_ moment: MonotonicTime) -> RecordTime {
+      let moment = max(moment, known?.monotonic ?? moment)
       var wall = date.addingTimeInterval(-Double(host.nanoseconds - moment.nanoseconds) / 1e9)
       if let known, known.monotonic <= moment {
         // In whole milliseconds, which a record keeps exactly, so counting forward loses nothing.
@@ -74,7 +82,8 @@ public struct CaptureGapTracker: Equatable, Sendable {
       stops[stream] = stops[stream] ?? .unconfirmed
       closed += apply(CaptureDecision(shared: nil, stops: stops), at: at(start))
     }
-    let time = decision.time == nil ? at(host) : RecordTime(boot: boot, monotonic: host, date: date)
+    let placed = decision.time == nil || known.map { host < $0.monotonic } == true
+    let time = placed ? at(host) : RecordTime(boot: boot, monotonic: host, date: date)
     return closed + apply(decision.answer, at: time)
   }
 

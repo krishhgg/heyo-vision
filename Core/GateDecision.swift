@@ -15,6 +15,9 @@ public struct StreamSpan: Equatable, Sendable {
   /// clock of `GateTime.nanoseconds`, capped at `Int64.max`. Nil when the decision stops the
   /// stream.
   public let validUntil: Int64?
+  /// When the earlier of the focus read and the console read that the decision used started, on
+  /// the host clock. Nil when the decision stops the stream.
+  public let readsStarted: MonotonicTime?
 }
 
 /// A decision of `GateReadings`, with what a capture source needs to check its samples. Only
@@ -27,13 +30,15 @@ public struct GateDecision: Sendable {
   /// The boot the gate is in. Nil when the gate has had no time yet.
   public let boot: UUID?
   /// The newest host time the gate has seen in this boot. A decision that allows any stream was
-  /// made at a time that counted, and this is that time's host time. Nil when `boot` is nil.
+  /// made at a time that counted, and this is that time's host time. A decision whose clock
+  /// sample failed has the sample's continuous read less the time slept at the last time that
+  /// counted instead, when that is later. Nil when `boot` is nil.
   public let host: MonotonicTime?
   /// Every stream's counter, allowed span and validity.
   public let spans: [CaptureStream: StreamSpan]
   /// The streams the previous decision allowed and that this one came at or after the
-  /// `validUntil` of, each with the host time a gap starts at. That is this decision's host time
-  /// less the time that passed since `validUntil`, and never before the previous decision.
+  /// `validUntil` of, each with the host time a gap starts at. That is `validUntil` less the time
+  /// slept at the last time that counted, and never before the previous decision.
   let lapses: [CaptureStream: MonotonicTime]
   /// Orders decisions of one `GateReadings` value.
   let serial: Int
@@ -41,14 +46,13 @@ public struct GateDecision: Sendable {
 
 /// A sample a capture source holds before it commits it, and the rule for keeping it.
 ///
-/// A source keeps a sample only when three things hold. The sample's host time is at or after
-/// `allowedSince` of the decision that admitted it. A later decision whose host time is at least
-/// `holdingPeriod` after the sample's allows the stream. And that decision's counter equals the
-/// one at admission, so no event ended the stream's allowed span in between.
+/// A source keeps a sample only when four things hold. The sample's host time is after
+/// `allowedSince` of the decision that admitted it. A later decision allows the stream with the
+/// counter from admission, so no event ended the stream's allowed span in between. That
+/// decision's host time is at least `holdingPeriod` after the sample's. And the focus and console
+/// reads that decision used both started after the sample's host time.
 public struct HeldSample: Equatable, Sendable {
-  /// How long a sample is held. A reading counts for `GateReadings.maximumAge` on the clock that
-  /// runs through sleep, and the time slept that turns it into host time is off by up to half
-  /// `GateTime.measurementLimit` at each end.
+  /// The least time a sample is held, on the host clock.
   public static let holdingPeriod = GateReadings.maximumAge + GateTime.measurementLimit
 
   public enum Verdict: Equatable, Sendable {
@@ -68,12 +72,13 @@ public struct HeldSample: Equatable, Sendable {
 
   /// Admits a sample of `stream` taken at `host` on the host clock. Returns nil, which means the
   /// source drops the sample, when `decision` is nil or stops the stream, or when the sample was
-  /// taken before the stream's allowed span began.
+  /// taken at or before `allowedSince`. The host clock stops during sleep, so a sample at exactly
+  /// `allowedSince` can come from the stop before the span.
   public init?(
     _ stream: CaptureStream, takenAt host: MonotonicTime, admittedBy decision: GateDecision?
   ) {
     guard let decision, decision.answer.allows(stream), let span = decision.spans[stream],
-      let since = span.allowedSince, host >= since
+      let since = span.allowedSince, host > since
     else { return nil }
     self.stream = stream
     self.host = host
@@ -81,14 +86,16 @@ public struct HeldSample: Equatable, Sendable {
   }
 
   /// What to do with the sample under `decision`, which is nil when the source was told to stop.
-  /// A decision that stops the stream, or allows it with another counter, drops the sample.
+  /// A decision that stops the stream, or allows it with another counter, drops the sample. One
+  /// in the same span keeps it once its host time is at least `holdingPeriod` after the sample's
+  /// and its focus and console reads both started after the sample.
   public func verdict(under decision: GateDecision?) -> Verdict {
     guard let decision, decision.answer.allows(stream), let span = decision.spans[stream],
-      span.counter == counter, let made = decision.host
+      span.counter == counter, let made = decision.host, let reads = span.readsStarted
     else { return .drop }
     // A decision that allows a stream has a host time of zero or more, so this cannot overflow.
-    let confirmed = host.nanoseconds <= made.nanoseconds - Self.holdingPeriod.nanoseconds
-    return confirmed ? .keep : .hold
+    let held = host.nanoseconds <= made.nanoseconds - Self.holdingPeriod.nanoseconds
+    return held && reads > host ? .keep : .hold
   }
 }
 
