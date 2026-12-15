@@ -2,7 +2,7 @@
 
 A Mac menu-bar app that reads the user's cursor, gaze and screen so an assistant knows what the user is doing without being told. [docs/plan.md](docs/plan.md) describes the plan, and [docs/privacy.md](docs/privacy.md) lists what the app captures, stores and sends.
 
-This is an early developer build. Today it shows a menu-bar item with a Quit entry and does nothing else. The product name is not final. `Config/Product.xcconfig` sets the display name and bundle identifier.
+This is an early developer build. Today it shows a menu-bar item with the capture state, a pause switch and Quit. It captures nothing yet. The product name is not final. `Config/Product.xcconfig` sets the display name and bundle identifier.
 
 ## Requirements
 
