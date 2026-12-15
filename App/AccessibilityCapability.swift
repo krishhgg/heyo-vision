@@ -2,15 +2,18 @@ import ApplicationServices
 import Core
 import Foundation
 
-/// Accessibility. A delivery is a read of the focused element's role that returns a string. The
-/// role is dropped, and no other attribute is read, so no value or label is ever touched. A read
-/// runs every 100 ms until the session stops.
+/// Accessibility. Each read asks the system-wide element for `AXFocusedUIElement`, then asks the
+/// element it returns for `AXRole`. Neither call reads a label or a value, both results are
+/// dropped, and no other attribute is read. A delivery is a read whose role is a string. A read
+/// runs every 100 ms until the session stops, and each one first checks that the permission still
+/// reads as granted.
 struct AccessibilityCapability: Capability {
   let permission = Permission.accessibility
 
   func status() -> PermissionState { PermissionState(trusted: AXIsProcessTrusted()) }
 
-  /// macOS answers only yes or no, so this asks, which shows the prompt, and opens the pane.
+  /// macOS answers only yes or no, so this asks, which shows the prompt while the process is not
+  /// trusted, and opens the pane.
   @MainActor func ask(current: PermissionState) {
     // The value of kAXTrustedCheckOptionPrompt, which Swift 6 cannot read as a shared variable.
     _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -35,8 +38,8 @@ struct AccessibilityCapability: Capability {
     return TimerSession(timer: timer)
   }
 
-  /// Reads the focused element, then its role, and keeps neither. A role that is not a string
-  /// counts as a failed read.
+  /// Reads `AXFocusedUIElement`, then `AXRole` of that element, and keeps neither. A role that
+  /// is not a string counts as a failed read.
   private static func readFocusedRole() -> AXError {
     let system = AXUIElementCreateSystemWide()
     AXUIElementSetMessagingTimeout(system, 0.5)

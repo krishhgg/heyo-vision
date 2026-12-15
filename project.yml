@@ -34,6 +34,18 @@ targets:
     dependencies:
       - target: Core
       - target: ModelClient
+    # Xcode generates only the keys it knows from build settings, and this is not one of them, so
+    # XcodeGen writes it to App/Info.plist, which Xcode merges with the generated keys.
+    info:
+      path: App/Info.plist
+      properties:
+        # XcodeGen would otherwise write fixed version numbers here.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Apple's ScreenCaptureKit documentation asks apps that capture the screen for this key.
+        NSScreenCaptureUsageDescription: >-
+          The app reads the screen of the apps you have not excluded, so a question can include
+          what you are working on.
     settings:
       base:
         PRODUCT_NAME: $(APP_DISPLAY_NAME)

@@ -5,15 +5,16 @@ import ScreenCaptureKit
 
 /// Screen capture. A delivery is a complete frame of the built-in display, or of the main display
 /// on a Mac without one, through a filter that includes only the running apps that
-/// `ExclusionList` admits, never this app. The frame is dropped as it arrives.
+/// `ExclusionList` admits, never this app. The filter is built once from the apps running when
+/// the test starts. The frame is dropped as it arrives.
 struct ScreenCapability: Capability {
   let permission = Permission.screenRecording
   var exclusions = ExclusionList()
 
   func status() -> PermissionState { PermissionState(trusted: CGPreflightScreenCaptureAccess()) }
 
-  /// macOS answers only yes or no, so this asks, which shows the prompt only if macOS has not
-  /// asked before, and opens the pane.
+  /// macOS answers only yes or no, so this asks, which the header says may prompt, and opens the
+  /// pane.
   @MainActor func ask(current: PermissionState) {
     _ = CGRequestScreenCaptureAccess()
     openPrivacySettings("Privacy_ScreenCapture")
