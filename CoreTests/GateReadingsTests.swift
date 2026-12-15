@@ -739,15 +739,58 @@ struct GateReadingsTests {
     readings.expect(.unconfirmed, at: ms(900))
     readings.expectSessionDue(true, at: ms(900))
     readings.finish(ticket, .known(textArea), kept: false)
-    readings.readAll(at: ms(901))
-    readings.expect(nil, at: ms(902))
+    // Nothing read before the newest time, 1,010 ms, counts.
+    readings.recordSession(unlocked, at: ms(901))
+    let read = readings.startFocusRead(frontmostApp: .known(editor), at: ms(901))
+    readings.finish(read, .known(textArea), kept: false)
+    let poll = readings.startPermissionRead(at: ms(901))
+    readings.finish(poll, granted, kept: false)
+    readings.expect(.unconfirmed, at: ms(902))
+    readings.readAll(at: ms(1_010))
+    readings.expect(nil, at: ms(1_011))
     var asleep = readings
-    asleep.note(.willSleep, at: ms(910))
+    asleep.note(.willSleep, at: ms(1_020))
     asleep.expect(.sleep, at: ms(800))
     var locked = readings
-    locked.note(.locked, at: ms(910))
-    locked.readAll(at: ms(800))
+    locked.note(.locked, at: ms(1_020))
+    locked.recordSession(unlocked, at: ms(800))
     locked.expect(.screenLocked, at: ms(801))
+  }
+
+  // A time that went back discards a reading that stopped capture or a stream. A read or a poll
+  // that starts before the newest time then shows no stop. It is older than what was discarded,
+  // so it is not kept, and the decision at the next newer time stops.
+  @Test func aReadOrAPollThatStartsBeforeTheNewestTimeIsNotKept() {
+    var revoked = granted
+    revoked[.screen] = .permissionMissing
+    var readings = ready()
+    readings.read(passwordField, at: ms(30))
+    readings.poll(revoked, at: ms(30))
+    readings.expect(.secureTextField, at: ms(31))
+    readings.expectSessionDue(true, at: ms(5))
+    readings.recordSession(unlocked, at: ms(25))
+    let read = readings.startFocusRead(frontmostApp: .known(editor), at: ms(25))
+    readings.finish(read, .known(textArea), kept: false)
+    let poll = readings.startPermissionRead(at: ms(25))
+    readings.finish(poll, granted, kept: false)
+    readings.expect(.unconfirmed, at: ms(32))
+    readings.readAll(at: ms(33))
+    readings.expect(nil, at: ms(34))
+  }
+
+  // A time from the boot before does not bring that boot back. Nothing read at it counts, and the
+  // gate stays in the new boot.
+  @Test func aBootTheGateHasLeftDoesNotComeBack() {
+    var readings = ready()
+    readings.expect(.unconfirmed, at: ms(5, bootB))
+    readings.recordSession(unlocked, at: ms(20))
+    let read = readings.startFocusRead(frontmostApp: .known(editor), at: ms(20))
+    readings.finish(read, .known(textArea), kept: false)
+    let poll = readings.startPermissionRead(at: ms(20))
+    readings.finish(poll, granted, kept: false)
+    readings.expect(.unconfirmed, at: ms(21))
+    readings.readAll(at: ms(6, bootB))
+    readings.expect(nil, at: ms(7, bootB))
   }
 
   @Test func aNewBootDiscardsEverything() {
@@ -804,12 +847,16 @@ struct GateReadingsTests {
     readings.note(.willSleep, at: ms(110, slept: 50))
     readings.expect(.sleep, at: ms(120, slept: 0))
     readings.expect(.sleep, at: ms(130, slept: 50))
-    readings.expect(.unconfirmed, at: ms(140, slept: 60))
-    // A notice whose own time slept shrank counts from the last usable time before it.
+    // The drop put the host clock at 120 ms. Growth counts once the host clock is back there.
+    readings.expect(.sleep, at: ms(140, slept: 60))
+    readings.expect(.unconfirmed, at: ms(180, slept: 60))
+    // A notice whose own time slept shrank counts from the last usable time before it, and its
+    // host clock was at 110 ms.
     var shrunk = ready(at: ms(100, slept: 50))
     shrunk.note(.willSleep, at: ms(110, slept: 0))
     shrunk.expect(.sleep, at: ms(120, slept: 50))
-    shrunk.expect(.unconfirmed, at: ms(130, slept: 60))
+    shrunk.expect(.sleep, at: ms(130, slept: 60))
+    shrunk.expect(.unconfirmed, at: ms(170, slept: 60))
   }
 
   // The review's sequence. The time slept drops, fresh readings are taken, and then it grows by
@@ -836,7 +883,9 @@ struct GateReadingsTests {
   @Test(arguments: [0, 200] as [Int64])
   func aShortSleepWithNoNoticeDiscardsAFocusReadTakenBeforeIt(sleptBefore: Int64) {
     var readings = ready(at: ms(400, slept: sleptBefore))
-    readings.readAll(at: ms(410))
+    // After the bad measurement, the first time is not usable and nothing read at it counts.
+    readings.recordSession(unlocked, at: ms(410))
+    readings.readAll(at: ms(411))
     readings.read(at: ms(500))
     readings.expect(nil, at: ms(500))
     readings.expect(.unconfirmed, at: ms(660, slept: 150))
@@ -924,21 +973,120 @@ struct GateReadingsTests {
     readings.expect(nil, at: ms(401))
   }
 
+  // The review's sequence. A time that went back reaches the gate after a sleep notice, and then a
+  // wake notice timed before the sleep notice shows 10 ms of sleep. That growth is older than the
+  // notice, so it does not end it. Growth at a time after the notice does.
+  @Test func anOlderWakeDoesNotEndASleepNoticeThroughTheSleepItShows() {
+    var readings = ready()
+    readings.note(.willSleep, at: ms(100))
+    readings.expectSessionDue(true, at: ms(5))
+    readings.note(.didWake, at: ms(20, slept: 10))
+    for time in stride(from: Int64(110), through: 510, by: 100) {
+      readings.readAll(at: ms(time, slept: 9))
+      readings.expect(.sleep, at: ms(time + 1, slept: 9))
+    }
+    readings.readAll(at: ms(520, slept: 10))
+    readings.expect(nil, at: ms(521, slept: 10))
+  }
+
+  // A usable time before the newest one does not set the time slept that a sleep notice with no
+  // time counts from. The 20 ms slept before the notice would otherwise end it.
+  @Test func anOlderTimeDoesNotSetTheTimeSleptThatASleepNoticeCountsFrom() {
+    var readings = ready(at: ms(100, slept: 20))
+    readings.expectSessionDue(true, at: ms(50))
+    readings.expectSessionDue(true, at: ms(60))
+    readings.note(.willSleep, at: nil)
+    readings.readAll(at: ms(110, slept: 20))
+    readings.expect(.sleep, at: ms(111, slept: 20))
+    readings.readAll(at: ms(130, slept: 30))
+    readings.expect(nil, at: ms(131, slept: 30))
+  }
+
+  // The review's sequence. A time that went back reaches the gate, the session resigns with a
+  // failed clock sample, and a session read that started before the newest time shows the console.
+  // The read is older than the notice, so it does not end it.
+  @Test func anOlderReadingDoesNotEndAResignationWithNoTime() {
+    var readings = ready(at: ms(20))
+    readings.expectSessionDue(true, at: ms(5))
+    readings.note(.sessionResigned, at: nil)
+    readings.recordSession(unlocked, at: ms(10))
+    for time in stride(from: Int64(30), through: 430, by: 100) {
+      readings.poll(at: ms(time))
+      readings.read(at: ms(time))
+      readings.expect(.screenLocked, at: ms(time + 1))
+    }
+    readings.readAll(at: ms(440))
+    readings.expect(nil, at: ms(441))
+  }
+
+  // A session read whose time is the first the gate is given after a resignation with no time may
+  // have started before the notice, so it does not end it. The next read does. A notice that the
+  // session became active ends it only when its time is not before the newest one.
+  @Test func theFirstTimeAfterAResignationWithNoTimeDoesNotEndIt() {
+    var readings = ready(at: ms(20))
+    readings.note(.sessionResigned, at: nil)
+    readings.readAll(at: ms(25))
+    readings.expect(.screenLocked, at: ms(26))
+    readings.readAll(at: ms(125))
+    readings.expect(nil, at: ms(126))
+    // A caller that asks whether a reading is due gives the gate the time before it reads.
+    var asked = ready(at: ms(20))
+    asked.note(.sessionResigned, at: nil)
+    asked.expectSessionDue(true, at: ms(25))
+    asked.readAll(at: ms(25))
+    asked.expect(nil, at: ms(26))
+    var active = ready(at: ms(20))
+    active.note(.sessionResigned, at: nil)
+    active.note(.sessionActivated, at: ms(10))
+    active.recordSession(unlocked, at: ms(15))
+    active.expect(.screenLocked, at: ms(16))
+    active.note(.sessionActivated, at: ms(30))
+    active.expect(.unconfirmed, at: ms(31))
+    active.readAll(at: ms(32))
+    active.expect(nil, at: ms(33))
+  }
+
+  // A time that went back discards a reading or a notice that showed the session off the console.
+  // A session read that started before that reading or notice then shows the console. It is older
+  // than what was discarded, so it does not count, and capture waits for a read at a newer time.
+  @Test func anOlderReadingDoesNotShowTheSessionOnTheConsole() {
+    var read = ready()
+    read.recordSession(offConsole, at: ms(30))
+    read.expect(.screenLocked, at: ms(31))
+    var noticed = ready()
+    noticed.note(.sessionResigned, at: ms(30))
+    noticed.expect(.screenLocked, at: ms(31))
+    for var readings in [read, noticed] {
+      readings.expectSessionDue(true, at: ms(5))
+      readings.recordSession(unlocked, at: ms(25))
+      readings.poll(at: ms(32))
+      readings.read(at: ms(32))
+      readings.expect(.unconfirmed, at: ms(33))
+      readings.readAll(at: ms(34))
+      readings.expect(nil, at: ms(35))
+    }
+  }
+
   // The time slept cannot grow by more than the time that passed. A time that says so has a host
   // clock that went back, and it discards the readings like a time that went back.
   @Test func aHostClockThatWentBackDiscardsEveryReading() {
     var readings = ready(at: ms(1_010))
     readings.expect(nil, at: ms(1_010))
     readings.expect(.unconfirmed, at: ms(1_011, slept: 6))
-    readings.readAll(at: ms(1_012, slept: 6))
-    readings.expect(nil, at: ms(1_013, slept: 6))
+    // Readings count again once the host clock has passed where it was, 1,010 ms.
+    readings.recordSession(unlocked, at: ms(1_012, slept: 6))
+    let read = readings.startFocusRead(frontmostApp: .known(editor), at: ms(1_012, slept: 6))
+    readings.finish(read, .known(textArea), kept: false)
+    readings.expect(.unconfirmed, at: ms(1_013, slept: 6))
+    readings.readAll(at: ms(1_016, slept: 6))
+    readings.expect(nil, at: ms(1_017, slept: 6))
     // A lock notice at host time 1,020 ms. The next times are later on the continuous clock and
     // earlier on the host clock, so a reading at one of them does not confirm the notice.
     var noticed = ready(at: ms(1_020))
     noticed.note(.locked, at: ms(1_020))
     noticed.expect(.screenLocked, at: ms(1_021, slept: 6))
     noticed.recordSession(locked, at: ms(1_022, slept: 6))
-    noticed.readAll(at: ms(1_023, slept: 6))
+    noticed.recordSession(unlocked, at: ms(1_023, slept: 6))
     noticed.expect(.screenLocked, at: ms(1_024, slept: 6))
     noticed.readAll(at: ms(1_030, slept: 6))
     noticed.expect(.screenLocked, at: ms(1_031, slept: 6))
