@@ -24,7 +24,7 @@ A capability test shows that a granted permission works, and runs only when the 
 - Accessibility: the test reads the focused element's role and drops it. It reads no other attribute.
 - Input Monitoring: the test makes an event tap that only listens, for modifier key changes only, and closes it. Those events carry no characters.
 
-A test runs only while its permission reads as granted, because using a capability without the permission can make macOS ask.
+A test starts only if a status read just before the start says granted, because using a capability without the permission can make macOS ask. The Accessibility test reads the status again before each read. While the permission screen is open it reads every status once a second, and when one of those reads finds that a running test's permission is no longer granted, the test stops and reports not tested.
 
 ## What the app writes to disk
 

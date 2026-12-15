@@ -9,17 +9,28 @@ import SwiftUI
   private(set) var states: [Permission: PermissionState] = [:]
   private(set) var results: [Permission: CapabilityResult] = [:]
   private(set) var testing: Set<Permission> = []
+  @ObservationIgnored private var running: [Permission: Task<CapabilityResult, Never>] = [:]
 
   init(capabilities: [any Capability]) { self.capabilities = capabilities }
 
+  /// Reads every status. A running test whose permission no longer reads as granted is cancelled,
+  /// which stops its session and ends it as not tested.
   func refresh() {
-    for capability in capabilities { states[capability.permission] = capability.status() }
+    for capability in capabilities {
+      let state = capability.status()
+      states[capability.permission] = state
+      if state != .granted { running[capability.permission]?.cancel() }
+    }
   }
 
   func test(_ capability: any Capability) async {
-    testing.insert(capability.permission)
-    results[capability.permission] = await capability.test()
-    testing.remove(capability.permission)
+    let permission = capability.permission
+    testing.insert(permission)
+    let task = Task { await capability.test() }
+    running[permission] = task
+    results[permission] = await task.value
+    running[permission] = nil
+    testing.remove(permission)
   }
 }
 

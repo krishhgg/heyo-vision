@@ -20,6 +20,7 @@ struct AccessibilityCapability: Capability {
   func start(_ report: @escaping @Sendable (CapabilityEvent) -> Void) -> any CapabilitySession {
     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "capability.ax"))
     timer.setEventHandler {
+      guard status() == .granted else { return report(.permissionMissing) }
       let error = Self.readFocusedRole()
       if error == .success {
         report(.delivered)
@@ -56,5 +57,11 @@ struct AccessibilityCapability: Capability {
 private final class TimerSession: CapabilitySession, @unchecked Sendable {
   private let timer: any DispatchSourceTimer
   init(timer: any DispatchSourceTimer) { self.timer = timer }
-  func stop() { timer.cancel() }
+  /// Returns after a read under way has finished, because the cancel handler runs only then.
+  func stop() async {
+    await withCheckedContinuation { done in
+      timer.setCancelHandler { done.resume() }
+      timer.cancel()
+    }
+  }
 }

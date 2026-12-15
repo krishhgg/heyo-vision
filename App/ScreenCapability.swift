@@ -20,9 +20,7 @@ struct ScreenCapability: Capability {
   }
 
   func start(_ report: @escaping @Sendable (CapabilityEvent) -> Void) -> any CapabilitySession {
-    let session = ScreenSession(report: report)
-    Task { await session.start(exclusions: exclusions) }
-    return session
+    ScreenSession(report: report, exclusions: exclusions)
   }
 }
 
@@ -33,11 +31,17 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
   private let queue = DispatchQueue(label: "capability.screen")
   private let lock = NSLock()
   private var stream: SCStream?
-  private var stopped = false
+  private var lifecycle = SessionLifecycle()
+  private var startup: Task<Void, Never>?
 
-  init(report: @escaping @Sendable (CapabilityEvent) -> Void) { self.report = report }
+  init(report: @escaping @Sendable (CapabilityEvent) -> Void, exclusions: ExclusionList) {
+    self.report = report
+    super.init()
+    let startup = Task { await start(exclusions: exclusions) }
+    lock.withLock { self.startup = startup }
+  }
 
-  func start(exclusions: ExclusionList) async {
+  private func start(exclusions: ExclusionList) async {
     do {
       let content = try await SCShareableContent.excludingDesktopWindows(
         false, onScreenWindowsOnly: true)
@@ -57,22 +61,25 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
       configuration.minimumFrameInterval = CMTime(value: 1, timescale: 10)
       let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
       try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-      let started = lock.withLock {
-        if !stopped { self.stream = stream }
-        return !stopped
+      let mayStart = lock.withLock {
+        self.stream = stream
+        return lifecycle.mayStart()
       }
-      if started { try await stream.startCapture() }
+      guard mayStart else { return }
+      try await stream.startCapture()
+      // A stop that came while the stream started found nothing running, so this task stops it.
+      if lock.withLock({ lifecycle.started() }) { try? await stream.stopCapture() }
     } catch {
       report(.failure(Self.result(error)))
     }
   }
 
-  func stop() {
-    let stream = lock.withLock {
-      stopped = true
-      return self.stream
-    }
-    stream?.stopCapture()
+  /// Stops a running stream, then waits for a start under way, which stops its own stream. A stream
+  /// that never started is not stopped, so no stop error reaches the test.
+  func stop() async {
+    let (running, startup) = lock.withLock { (lifecycle.stop() ? stream : nil, self.startup) }
+    try? await running?.stopCapture()
+    await startup?.value
   }
 
   func stream(
