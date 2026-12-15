@@ -258,8 +258,8 @@ public struct GateReadings: Sendable {
   /// a lock. It neither confirms a lock notice nor ends a lock, it does not end a resignation, and
   /// it does not set the console reading, so it neither replaces a newer reading or notice nor
   /// puts off the next read. Its result is still compared with what the session was last shown or
-  /// told to be. A difference discards the focus reading, and a result other than unlocked is
-  /// what the next result is compared with. Returns whether the read was current.
+  /// told to be. A difference discards the focus reading, and a result other than unlocked sets
+  /// `lastSession`. Returns whether the read was current.
   @discardableResult
   public mutating func finishSessionRead(
     _ ticket: SessionTicket, _ observation: SessionObservation?
