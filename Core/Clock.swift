@@ -26,7 +26,12 @@ public struct RecordTime: Codable, Hashable, Sendable {
   /// Identifies the boot, such as the kernel's boot session UUID.
   public var boot: UUID
   public var monotonic: MonotonicTime
-  public var wallMilliseconds: Int64
+  /// Always inside `supportedDates`. It is set only by the two initializers.
+  public let wallMilliseconds: Int64
+
+  /// The wall-clock range a record can hold: Foundation's distant past, in year 1, to its distant
+  /// future, in year 4001. Inside it a `Date` holds every whole millisecond exactly.
+  public static let supportedDates = Date.distantPast...Date.distantFuture
 
   /// Milliseconds from 1970 to Foundation's reference date, the start of 2001.
   private static let referenceDate: Int64 = 978_307_200_000
@@ -34,10 +39,17 @@ public struct RecordTime: Codable, Hashable, Sendable {
   /// Keeps the last whole millisecond that is not after `date`. The sum is done from the
   /// reference date, where `Date` is exact, and corrected by one where the multiplication rounds,
   /// so an instant just before midnight stays on its day and `date` reads back to the same value.
+  /// A date outside `supportedDates` is moved to the nearest end, and one that is not a number to
+  /// the start.
   public init(boot: UUID, monotonic: MonotonicTime, date: Date) {
     self.boot = boot
     self.monotonic = monotonic
-    let seconds = date.timeIntervalSinceReferenceDate
+    let first = Self.supportedDates.lowerBound.timeIntervalSinceReferenceDate
+    let last = Self.supportedDates.upperBound.timeIntervalSinceReferenceDate
+    // The comparison is on the raw seconds, because a `Date` that is not a number compares as
+    // later than every other date.
+    let given = date.timeIntervalSinceReferenceDate
+    let seconds = given >= first ? min(given, last) : first
     var milliseconds = Int64((seconds * 1000).rounded(.down))
     if Double(milliseconds) / 1000 > seconds {
       milliseconds -= 1
@@ -45,6 +57,22 @@ public struct RecordTime: Codable, Hashable, Sendable {
       milliseconds += 1
     }
     wallMilliseconds = milliseconds + Self.referenceDate
+  }
+
+  /// Refuses a wall clock outside `supportedDates`, so `date` is safe for every record read.
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    boot = try container.decode(UUID.self, forKey: .boot)
+    monotonic = try container.decode(MonotonicTime.self, forKey: .monotonic)
+    wallMilliseconds = try container.decode(Int64.self, forKey: .wallMilliseconds)
+    let range = Self.supportedDates
+    let first = RecordTime(boot: boot, monotonic: monotonic, date: range.lowerBound)
+    let last = RecordTime(boot: boot, monotonic: monotonic, date: range.upperBound)
+    guard (first.wallMilliseconds...last.wallMilliseconds).contains(wallMilliseconds) else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .wallMilliseconds, in: container,
+        debugDescription: "The wall clock is outside the supported range.")
+    }
   }
 
   public var date: Date {

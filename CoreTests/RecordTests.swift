@@ -75,10 +75,42 @@ struct RecordTests {
     #expect(wall(midnight.nextDown).wallMilliseconds == 1_797_292_799_999)
     #expect(wall(-0.0005).wallMilliseconds == 978_307_199_999)
     // Reading a record's date and writing it again gives the same millisecond.
-    for offset in stride(from: Int64(-5000), through: 5000, by: 1) {
-      var time = wall(midnight)
-      time.wallMilliseconds += offset * 7919 + offset
-      #expect(wall(time.date.timeIntervalSinceReferenceDate) == time)
+    let ends = RecordTime.supportedDates
+    let starts = [ends.lowerBound.timeIntervalSinceReferenceDate, -86_400, midnight]
+    for start in starts {
+      for step in 0..<3000 {
+        let time = wall(start + Double(step) * 7.919)
+        #expect(wall(time.date.timeIntervalSinceReferenceDate) == time)
+      }
+    }
+    #expect(wall(ends.upperBound.timeIntervalSinceReferenceDate).date == ends.upperBound)
+  }
+
+  @Test func keepsTheWallClockInsideTheSupportedRange() throws {
+    let wall = { (seconds: Double) in
+      RecordTime(
+        boot: boot, monotonic: MonotonicTime(nanoseconds: 0),
+        date: Date(timeIntervalSinceReferenceDate: seconds))
+    }
+    #expect(wall(1e15).date == Date.distantFuture)
+    #expect(wall(.infinity).date == Date.distantFuture)
+    #expect(wall(-1e15).date == Date.distantPast)
+    #expect(wall(.nan).date == Date.distantPast)
+
+    // A record on disk with a wall clock outside the range is refused, not read and trapped on.
+    let json = { (milliseconds: Int64) in
+      Data(
+        (#"{"id":"probe-1","kind":"mark","payload":{"record":"probe-1","verdict":"yes"},"#
+          + #""time":{"boot":"00000000-0000-0000-0000-000000000001","#
+          + #""monotonic":{"nanoseconds":0},"wallMilliseconds":\#(milliseconds)},"#
+          + #""version":{"appBuild":"7","schema":1}}"#).utf8)
+    }
+    let last = wall(.infinity).wallMilliseconds
+    #expect(try RecordCoding.decode(Mark.self, from: json(last)).time.date == Date.distantFuture)
+    for outside in [Int64.min, wall(-.infinity).wallMilliseconds - 1, last + 1, Int64.max] {
+      #expect(throws: DecodingError.self) {
+        try RecordCoding.decode(Mark.self, from: json(outside))
+      }
     }
   }
 
