@@ -39,3 +39,31 @@ Binaries. The check reads `libCore.a` and every Mach-O file anywhere in the app 
 Tracked files. Files are denied by default. A file passes when it sits in `Fixtures/` or the asset catalog, or when its path is on the allow list in the script and its content is text. The allow list holds source, Markdown, shell and build configuration files. So an image, a video, a recording or any data file outside `Fixtures/` fails, whatever its format, and a new kind of file needs a line in the script. A tracked symlink or submodule fails. The check cannot tell a recording pasted into a source or Markdown file from ordinary text. The same goes for an image in a text format, such as an SVG saved under a Markdown name. It does not read `Fixtures/`, where everything must be synthetic.
 
 Every check exits with an error when a tool it depends on fails or a file cannot be read, so neither can produce a pass. Section 0, pull request 1.
+
+## One monotonic clock in nanoseconds since boot
+
+Camera frames, input events, screen frames and questions carry a `MonotonicTime`, which counts nanoseconds from boot on the host clock behind `mach_absolute_time`. The capture APIs the plan uses report host-clock times or seconds since boot, so the app should only need to change the unit. Each capture pull request confirms this for its source. The clock stops during sleep and restarts at boot, so every record also stores an identifier for the boot and the wall clock in whole milliseconds. The monotonic time orders records within one boot. The wall clock decides which day a record counts toward and when it expires. `Core` never reads either clock. Section 0, pull request 2.
+
+## Positions are top-left points on the built-in display
+
+Positions and rectangles are in points, with the origin at the top-left corner of the built-in display and y growing downward, as in screen frames and crops. AppKit positions, whose origin is bottom-left, are flipped at capture. Each position and rectangle stores the display scale, so it maps back to pixels of the frame it came from. Section 0, pull request 2.
+
+## Marks are separate records and cannot sit inside a decision input
+
+A decision record holds only the data a decision was made from. A mark is its own record that names the decision record's identifier, with a verdict of yes, no or unsure, and its record time is when it was given. Adding a mark never touches the decision record. The compiler enforces the split. A decision input must be `Codable`, and `Mark` and its verdict are not, so a decision input with a mark field does not compile. A `Mark` can only be made from a record that holds a decision input. `Mark` encodes itself through two hooks on `RecordPayload` instead. The type uses the plan's word, which also avoids a clash with SwiftUI's `Label` in the app. Section 0, pull request 2.
+
+## Records are JSON with sorted keys and one schema version
+
+A record encodes as one JSON object with `id`, `kind`, `time`, `version` and `payload`. Keys are sorted, so a record always gives the same bytes, and a test pins those bytes for one record. Times are integers, and identifiers and enum values are fixed strings. JSON needs nothing outside Foundation and stays readable on disk. `version.schema` is one number for every kind. It goes up when an existing kind's encoding changes. A new payload kind leaves it alone, because an older reader refuses an unknown kind by name. A record also carries the app build and, when a detector or rule made it, that producer's name and version. Gates group by producer and version, so results from different versions are never pooled. Section 0, pull request 2.
+
+## A reader stops at a newer schema
+
+A reader decodes `version.schema` before any other field. If the schema is newer than the build reads, decoding throws `newerSchema` and reads nothing else, because a newer build may have changed any field. The caller leaves that record untouched and reports it as unread. It does not delete it, rewrite it or count it. A schema older than any the build reads throws `unsupportedSchema`, and a record of another kind throws `wrongKind`. Section 0, pull request 2.
+
+## Capture gaps and capture time are kept per stream
+
+Capture can stop for one stream while the others run. For example, another app taking the camera stops gaze but not the cursor. So a gap names one stream (input, focused element, gaze or screen) and one reason from a closed list, and a stop that covers every stream writes one gap per stream. The reasons are the capture gate's four stops, sleep, a locked screen, another app taking the camera, a missing permission and a capture fault, which section 1 counts against a validation run. Daily counts keep capture seconds per stream and records written per kind. Section 0, pull request 2.
+
+## Days end at local midnight and retention counts elapsed time
+
+Daily counts take a `DayBoundary`, built from a calendar and a time zone the caller passes in, and split capture time at each local midnight. So a day with a daylight-saving change holds 23 or 25 hours. Captured contexts and answers expire exactly 336 hours after they were created and count as expired from that instant, so a clock change does not move the expiry. Section 0, pull request 2.
