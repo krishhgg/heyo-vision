@@ -89,6 +89,14 @@ public actor DiskStore {
     try top.folder(name, create: true)
   }
 
+  /// The type's kind name, if the store was opened with that type.
+  func registered<Payload: RecordPayload>(_ type: Payload.Type) throws -> String {
+    guard kinds[Payload.kind]?.type == ObjectIdentifier(type) else {
+      throw StoreError.unknownKind(Payload.kind)
+    }
+    return Payload.kind
+  }
+
   /// Copies the logs, the counts and the captured items into `destination`, a folder that must
   /// not exist yet, in the store's own layout. The store is only read. If the copy fails, the
   /// partial copy is removed.
@@ -177,6 +185,12 @@ public enum StoreError: Error, Equatable {
   case badName(String)
   /// Two kinds whose names differ only in case, or the same kind twice.
   case duplicateKind(String)
+  /// A payload type the store was not opened with.
+  case unknownKind(String)
+  /// A record whose version stamp does not carry the schema this build writes.
+  case notCurrentSchema(Int)
+  /// A record whose encoding does not read back as a record of its kind.
+  case unreadableRecord(String)
   case itemExists(String)
   case destinationInsideStore
   /// Another store holds the root open.

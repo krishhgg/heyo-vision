@@ -24,13 +24,18 @@ private struct LineHeader: Decodable {
 
 extension DiskStore {
   /// Appends a record as one line of JSON to its kind's log for the local day of its wall-clock
-  /// time, then adds it to that day's counts.
+  /// time, then adds it to that day's counts. A record of a type the store was not opened with,
+  /// or whose version stamp carries another schema, is refused before anything is written.
   public func append<Payload: RecordPayload>(_ record: Record<Payload>) throws {
-    let kind = try checkedName(Payload.kind)
+    let kind = try registered(Payload.self)
+    guard record.version.schema == VersionStamp.currentSchema else {
+      throw StoreError.notCurrentSchema(record.version.schema)
+    }
+    var line = try RecordCoding.encode(record)
+    guard kinds[kind]?.isReadable(line) == true else { throw StoreError.unreadableRecord(kind) }
+    line.append(newline)
     let day = boundary.day(containing: record.time.date)
     let loaded = try counts(on: day)
-    var line = try RecordCoding.encode(record)
-    line.append(newline)
     let end = try appendLine(
       line, to: try dayFolder(day, create: true).appending(path: kind + ".jsonl"))
     // A newer build wrote this day's counts, so they stay as they are.
@@ -45,7 +50,7 @@ extension DiskStore {
   public func records<Payload: RecordPayload>(
     _ type: Payload.Type
   ) throws -> StoreRead<[Record<Payload>]> {
-    let kind = try checkedName(Payload.kind)
+    let kind = try registered(type)
     var read = StoreRead<[Record<Payload>]>(value: [])
     for day in try days() {
       let log = try dayFolder(day).appending(path: kind + ".jsonl")

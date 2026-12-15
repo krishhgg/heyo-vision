@@ -18,6 +18,12 @@ private struct CapitalProbe: DecisionInput {
   var value: Int
 }
 
+/// Another type that claims `Probe`'s kind name.
+private struct ImpostorProbe: DecisionInput {
+  static let kind = "probe"
+  var other: String
+}
+
 private func time(_ date: Date) -> RecordTime {
   RecordTime(boot: boot, monotonic: MonotonicTime(nanoseconds: 1), date: date)
 }
@@ -200,6 +206,29 @@ struct DiskStoreTests {
     }
   }
 
+  @Test func refusesATypeItWasNotOpenedWith() async throws {
+    try await withRoot { root in
+      let store = try await DiskStore(
+        root: root, boundary: DayBoundary(timeZone: utc), kinds: [CaptureGap.self])
+      await #expect(throws: StoreError.unknownKind("probe")) {
+        try await store.append(probe(1, at: try noon()))
+      }
+      await #expect(throws: StoreError.unknownKind("probe")) {
+        try await store.records(Probe.self)
+      }
+      #expect(try snapshot(root).keys.sorted() == emptyLayout)
+    }
+  }
+
+  @Test func refusesAnotherTypeWithARegisteredKindName() async throws {
+    try await withStore { store, _ in
+      let record = Record(
+        id: RecordID(rawValue: "impostor"), time: time(try noon()),
+        version: VersionStamp(appBuild: "1"), payload: ImpostorProbe(other: "x"))
+      await #expect(throws: StoreError.unknownKind("probe")) { try await store.append(record) }
+    }
+  }
+
   @Test func skipsATornLastLineAndNeverRewritesIt() async throws {
     try await withStore { store, root in
       try await store.append(gap(1, at: try noon()))
@@ -240,6 +269,21 @@ struct DiskStoreTests {
       #expect(bytes.split(separator: UInt8(ascii: "\n"))[1] == newer.dropLast())
       let counts = try await store.dailyCounts().value[december15]
       #expect(counts?.records == ["captureGap": 2])
+    }
+  }
+
+  @Test func refusesARecordWithAnotherSchema() async throws {
+    try await withStore { store, root in
+      let stamp = try JSONDecoder().decode(
+        VersionStamp.self, from: Data(#"{"schema":2,"appBuild":"1"}"#.utf8))
+      let newer = Record(
+        id: RecordID(rawValue: "probe-2"), time: time(try noon()), version: stamp,
+        payload: Probe(value: 2))
+      await #expect(throws: StoreError.notCurrentSchema(2)) { try await store.append(newer) }
+      #expect(!fileManager.fileExists(atPath: log("probe", on: "2026-12-15", in: root).path))
+      let read = try await store.records(Probe.self)
+      #expect(read.value.isEmpty && read.unread.isEmpty)
+      #expect(try await store.dailyCounts().value[december15]?.records ?? [:] == [:])
     }
   }
 
