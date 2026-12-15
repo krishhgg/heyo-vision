@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks the privacy rules in docs/privacy.md that a machine can check.
 #
-#   scripts/check-privacy.sh                  source and committed-file checks
+#   scripts/check-privacy.sh                  source and tracked-file checks
 #   scripts/check-privacy.sh --products DIR   also checks the binaries in a build products folder
 #   scripts/check-privacy.sh --self-test      plants violations of each kind and expects failure
 #
@@ -23,57 +23,45 @@ SOURCE_NET="$NET|import[[:space:]]+($FRAMEWORKS|CFNetwork|dnssd)|(^|[^[:alnum:]_
 SOURCE_NET="$SOURCE_NET|(^|[^[:alnum:]_.])($CALLS)\("
 BINARY_NET="$NET|[[:space:]]_($CALLS|connect|connectx|bind|listen|accept|send|sendmsg|recv|recvmsg)$"
 BINARY_NET="$BINARY_NET|[[:space:]]_res_[a-z0-9_]*(query|search|send)$|/($FRAMEWORKS)\.framework/"
-# Removes comments and keeps strings. It follows nested block comments, and it knows that a
-# comment marker inside a string is not a comment.
-STRIP='undef $/; $_ = <STDIN>; $_ = "" unless defined; my $depth = 0;
-while ((pos($_) || 0) < length($_)) {
-  if ($depth) {
-    /\G(?:(\/\*)|(\*\/)|(\n)|.)/gcs or last;
-    $depth++ if defined $1; $depth-- if defined $2; print "\n" if defined $3;
-  } else {
-    /\G(?:(\/\*)|("""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*")|\/\/[^\n]*|(.))/gcs or last;
-    if (defined $1) { $depth = 1 } elsif (defined $2) { print $2 } elsif (defined $3) { print $3 }
-  }
-}'
-# Images, video and audio, by extension. Content type is checked as well.
-MEDIA_EXT='png|jpe?g|gif|heic|heif|tiff?|bmp|webp|svg|mov|mp4|m4v|avi|mkv|webm|wav|m4a|caf|aiff?|mp3'
-# Text data formats that can hold a recording. A file whose field names include a time field
-# and an input field is a recorded input stream. Values are not read.
-DATA_EXT='json|jsonl|ndjson|csv|tsv|plist'
-TIME_NAME='^(t|ts)$|timestamp|nanoseconds|monotonic'
-TIME_NAME="$TIME_NAME|time(_?(ms|ns|us|s|sec|secs|seconds|nanos|millis))?$"
-INPUT_NAME='cursor|click|scroll|gaze|mouse|pointer|fixation|key_?categor'
-ALLOWED='^(Fixtures/|App/Assets\.xcassets/)'
+# Tracked files are denied by default. A file passes when it sits in the folder for synthetic
+# fixtures or in the asset catalog, or when its path is on this list and its content is text.
+OPEN_DIRS='^(Fixtures/|App/Assets\.xcassets/)'
+TEXT_PATHS='\.(swift|h|m|mm|c|md|sh|xcconfig)$|^(\.gitignore|\.swift-format|project\.yml)$'
+TEXT_PATHS="$TEXT_PATHS|^\.github/workflows/[^/]+\.yml$|^Config/Local\.xcconfig\.example$"
+TEXT_MIME='^(text/|application/json$|inode/x-empty$|application/x-empty$)'
 
-# $1: repository root. Reads the Core and App sources with comments removed.
+# $1: repository root. Reads every file in Core and App as plain text, comments included.
 check_source() {
-  local list=$WORK/sources code=$WORK/code file status found=0
+  local links=$WORK/links hits=$WORK/source-hits status=0
   [ -d "$1/Core" ] && [ -d "$1/App" ] || { echo "no Core or App folder in $1" >&2; return 2; }
-  find "$1/Core" "$1/App" -type f \( -name '*.swift' -o -name '*.[chm]' -o -name '*.mm' \) \
-    -print0 >"$list" || return 2
-  while IFS= read -r -d '' file; do
-    [ -r "$file" ] || { echo "cannot read $file" >&2; return 2; }
-    perl -e "$STRIP" <"$file" >"$code" || return 2
-    status=0
-    grep -nE "$SOURCE_NET" "$code" >"$code.hits" || status=$?
-    [ "$status" -le 1 ] || return 2
-    if [ "$status" -eq 0 ]; then
-      echo "networking name in ${file#"$1"/}:" >&2
-      sed 's/^/  /' "$code.hits" >&2
-      found=1
-    fi
-  done <"$list"
-  return $found
+  find "$1/Core" "$1/App" -type l >"$links" || return 2
+  if [ -s "$links" ]; then
+    echo "symlink in Core or App:" >&2
+    cat "$links" >&2
+    return 1
+  fi
+  grep -rnE "$SOURCE_NET" "$1/Core" "$1/App" >"$hits" 2>"$hits.errors" || status=$?
+  if [ "$status" -gt 1 ] || [ -s "$hits.errors" ]; then
+    cat "$hits.errors" >&2
+    return 2
+  fi
+  [ "$status" -eq 1 ] && return 0
+  echo "networking name in Core or App:" >&2
+  cat "$hits" >&2
+  return 1
 }
 
-# $1: build products folder. Reads libCore.a and every file in the app's Contents/MacOS.
-# The ModelClient framework lives in Contents/Frameworks and is not read.
+# $1: build products folder. Reads libCore.a and every Mach-O file in the app bundle, following
+# symlinks. The ModelClient framework is the one exemption.
 check_binaries() {
-  local list=$WORK/binaries syms=$WORK/symbols hits=$WORK/hits bin status found=0 count=0
+  local list=$WORK/binaries syms=$WORK/symbols hits=$WORK/hits bin kind status found=0 count=0
   [ -f "$1/libCore.a" ] || { echo "no libCore.a in $1" >&2; return 2; }
-  printf '%s\0' "$1/libCore.a" >"$list"
-  find "$1" -path '*.app/Contents/MacOS/*' -type f -print0 >>"$list" || return 2
+  find -L "$1" -type f -path '*.app/Contents/*' \
+    ! -path '*.app/Contents/Frameworks/ModelClient.framework/*' -print0 >"$list" || return 2
+  printf '%s\0' "$1/libCore.a" >>"$list"
   while IFS= read -r -d '' bin; do
+    kind=$(file -b "$bin") || { echo "file cannot read $bin" >&2; return 2; }
+    case $kind in *Mach-O* | *"ar archive"*) ;; *) continue ;; esac
     count=$((count + 1))
     nm -a "$bin" >"$syms" 2>/dev/null || { echo "nm cannot read $bin" >&2; return 2; }
     xcrun swift-demangle <"$syms" >"$syms.demangled" || return 2
@@ -86,69 +74,41 @@ check_binaries() {
     grep -E "$NET" "$syms.strings" >>"$hits" || status=$?
     [ "$status" -le 1 ] || return 2
     if [ -s "$hits" ]; then
-      echo "networking symbol in $bin:" >&2
-      sed 's/^/  /' "$hits" >&2
       found=1
+      echo "networking symbol in $bin:" >&2
+      cat "$hits" >&2
     fi
   done <"$list"
   [ "$count" -ge 2 ] || { echo "no app executable in $1" >&2; return 2; }
   return $found
 }
 
-# $1: a text data file, $2: its extension. Writes the file's field names, one per line.
-field_names() {
-  local raw=$WORK/raw names=$WORK/names status=0
-  case $2 in
-    csv | tsv)
-      head -n 1 "$1" >"$raw" || return 2
-      tr ',\t' '\n\n' <"$raw" | tr -d '"\r ' >"$names" || return 2
-      ;;
-    plist)
-      plutil -convert xml1 -o "$raw" "$1" 2>/dev/null || return 2
-      grep -oE '<key>[^<]*</key>' "$raw" | sed -E 's/<\/?key>//g' >"$names" || status=$?
-      ;;
-    *) grep -oE '"[^"]+"[[:space:]]*:' "$1" | sed -E 's/^"//; s/"[[:space:]]*:$//' >"$names" ||
-      status=$? ;;
-  esac
-  [ "$status" -le 1 ] || return 2
-}
-
-# $1: a text data file, $2: its extension. Exits 0 when the file looks like a recorded input
-# stream and 1 when it does not.
-looks_recorded() {
-  local time=0 input=0
-  field_names "$1" "$2" || return 2
-  grep -qiE "$TIME_NAME" "$WORK/names" || time=$?
-  grep -qiE "$INPUT_NAME" "$WORK/names" || input=$?
-  [ "$time" -le 1 ] && [ "$input" -le 1 ] || return 2
-  [ "$time" -eq 0 ] && [ "$input" -eq 0 ]
-}
-
-# $1: repository root. Reads every file git tracks outside Fixtures/ and the asset catalog.
-# The body is a subshell so that nocasematch stays local.
-check_media() (
-  list=$WORK/files found=0 media="\\.($MEDIA_EXT)\$" data="\\.($DATA_EXT)\$"
-  shopt -s nocasematch
-  git -C "$1" ls-files -z >"$list" || return 2
-  while IFS= read -r -d '' path; do
-    [[ $path =~ $ALLOWED ]] && continue
-    [ -f "$1/$path" ] && [ -r "$1/$path" ] || { echo "cannot read $path" >&2; return 2; }
-    mime=$(file -b --mime-type "$1/$path") || { echo "file cannot read $path" >&2; return 2; }
-    if [[ $path =~ $media || $mime =~ ^(image|video|audio)/ ]]; then
-      echo "media outside Fixtures/ and the asset catalog: $path" >&2
+# $1: repository root. Reads every entry git tracks.
+check_files() {
+  local list=$WORK/files entry mode path mime found=0
+  git -C "$1" ls-files -s -z >"$list" || return 2
+  while IFS= read -r -d '' entry; do
+    mode=${entry%% *} path=${entry#*$'\t'}
+    if [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; then
+      echo "symlink or submodule: $path" >&2
       found=1
-    elif [[ $path =~ $data ]]; then
-      status=0
-      looks_recorded "$1/$path" "${BASH_REMATCH[1]}" || status=$?
-      [ "$status" -le 1 ] || { echo "cannot read the fields of $path" >&2; return 2; }
-      if [ "$status" -eq 0 ]; then
-        echo "recorded input outside Fixtures/: $path" >&2
+    elif [[ $path =~ $OPEN_DIRS ]]; then
+      continue
+    elif ! [[ $path =~ $TEXT_PATHS ]]; then
+      echo "not on the allow list, so it belongs in Fixtures/ if it is synthetic data: $path" >&2
+      found=1
+    else
+      [ -f "$1/$path" ] && [ ! -L "$1/$path" ] && [ -r "$1/$path" ] ||
+        { echo "cannot read $path" >&2; return 2; }
+      mime=$(file -b --mime-type "$1/$path") || { echo "file cannot read $path" >&2; return 2; }
+      if ! [[ $mime =~ $TEXT_MIME ]]; then
+        echo "content is $mime, not text: $path" >&2
         found=1
       fi
     fi
   done <"$list"
   return $found
-)
+}
 
 # $1: wanted exit status, $2: description, the rest: the check to run.
 expect() {
@@ -181,7 +141,7 @@ compile() {
     -o "$out" "$1.swift" 2>/dev/null)
 }
 
-# $1: description, $2: Swift source to plant in App. Expects the source check to reject it.
+# $1: description, $2: text to plant in an App source file. Expects the source check to reject it.
 rejects_source() {
   echo "$2" >"$REPO/App/Planted.swift"
   expect 1 "$1" check_source "$REPO"
@@ -190,18 +150,19 @@ rejects_source() {
 
 # $1: description, $2: a compiled file, $3: where to put it. Expects the binary check to reject it.
 rejects_binary() {
-  cp "$PRODUCTS/libCore.a" "$SELF_TEST_DIR/keep.a" && cp "$APP/Fake App" "$SELF_TEST_DIR/keep.dylib"
-  cp "$SELF_TEST_DIR/$2" "$3"
+  rm -rf "$SELF_TEST_DIR/keep" && cp -R "$PRODUCTS" "$SELF_TEST_DIR/keep"
+  mkdir -p "$(dirname "$3")" && cp "$SELF_TEST_DIR/$2" "$3"
   expect 1 "$1" check_binaries "$PRODUCTS"
-  cp "$SELF_TEST_DIR/keep.a" "$PRODUCTS/libCore.a" && cp "$SELF_TEST_DIR/keep.dylib" "$APP/Fake App"
+  rm -rf "$PRODUCTS" && mv "$SELF_TEST_DIR/keep" "$PRODUCTS"
 }
 
-# $1: description, $2: file name, $3: content. Expects the media check to reject the tracked file.
+# $1: description, $2: path in the test repository, $3: content. Expects the tracked-file check
+# to reject it.
 rejects_file() {
-  printf '%b' "$3" >"$REPO/docs/$2"
-  git -C "$REPO" add "docs/$2"
-  expect 1 "$1" check_media "$REPO"
-  git -C "$REPO" rm -q -f --cached "docs/$2" && rm "$REPO/docs/$2"
+  mkdir -p "$(dirname "$REPO/$2")" && printf '%b' "$3" >"$REPO/$2"
+  git -C "$REPO" add "$2"
+  expect 1 "$1" check_files "$REPO"
+  git -C "$REPO" rm -q -f --cached "$2" && rm "$REPO/$2"
 }
 
 png() { printf '\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\000\001\000\000\000\001\010\006' >"$1"; }
@@ -209,19 +170,20 @@ png() { printf '\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\000\001\000\000\000\
 self_test() {
   SELF_TEST_DIR=$WORK/self-test SELF_TEST_FAILED=0
   REPO=$SELF_TEST_DIR/repo PRODUCTS=$SELF_TEST_DIR/products
-  APP="$PRODUCTS/Fake App.app/Contents/MacOS"
-  mkdir -p "$REPO/Core" "$REPO/App/Assets.xcassets" "$REPO/Fixtures" "$REPO/docs" "$APP"
+  local app="$PRODUCTS/Fake App.app/Contents" foundation='import Foundation'
+  mkdir -p "$REPO/Core" "$REPO/App/Assets.xcassets" "$REPO/Fixtures" "$REPO/docs" \
+    "$REPO/.github/workflows" "$app/MacOS" "$app/Frameworks/ModelClient.framework"
   echo 'public let value = 1' >"$REPO/Core/Clean.swift"
-  printf '// Only ModelClient owns URLSession.\n/* No /* URLSession */ NWConnection\n here. */\n' \
-    >"$REPO/App/Clean.swift"
-  echo 'let slashes = "//"; func accept(host: Int) -> Int { host }' >>"$REPO/App/Clean.swift"
+  echo 'let slashes = "//"; func accept(host: Int) -> Int { host }' >"$REPO/App/Clean.swift"
   png "$REPO/Fixtures/frame.png"
+  echo '[{"t": 1.5, "cursor": {"x": 1}}]' >"$REPO/Fixtures/session.json"
   png "$REPO/App/Assets.xcassets/icon.png"
-  printf 'timestamp,amount,item\n1,10,Wireless mouse\n' >"$REPO/docs/budget.csv"
-  echo '{"timeout": 5, "note": "scroll speed"}' >"$REPO/docs/settings.json"
+  echo '# Notes' >"$REPO/docs/notes.md"
+  echo '{"version": 1}' >"$REPO/.swift-format"
+  echo 'name: Fake' | tee "$REPO/project.yml" >"$REPO/.github/workflows/ci.yml"
+  : >"$REPO/App/Empty.swift"
   git -C "$REPO" init -q && git -C "$REPO" add -A
 
-  local foundation='import Foundation'
   compile clean -static 'public func value() -> Int { 1 }' &&
     compile clean "" 'public func value() -> Int { 1 }' &&
     compile net -static "$foundation; public func s() -> URLSession { .shared }" &&
@@ -235,47 +197,63 @@ self_test() {
       NSClassFromString(\"NSURLSession\") != nil }" ||
     { echo "self-test cannot compile" >&2; return 2; }
   cp "$SELF_TEST_DIR/libclean.a" "$PRODUCTS/libCore.a"
-  cp "$SELF_TEST_DIR/clean.dylib" "$APP/Fake App"
+  cp "$SELF_TEST_DIR/clean.dylib" "$app/MacOS/Fake App"
+  cp "$SELF_TEST_DIR/net.dylib" "$app/Frameworks/ModelClient.framework/ModelClient"
+  echo 'not code' >"$app/Info.plist"
 
-  expect 0 "clean source passes, and comments may name networking APIs" check_source "$REPO"
-  expect 0 "clean binaries pass" check_binaries "$PRODUCTS"
-  expect 0 "fixtures, the asset catalog and ordinary data files pass" check_media "$REPO"
+  expect 0 "clean source passes" check_source "$REPO"
+  expect 0 "clean binaries pass, and ModelClient may use the network" check_binaries "$PRODUCTS"
+  expect 0 "source, docs, config, fixtures and the asset catalog pass" check_files "$REPO"
 
   rejects_source "URLSession in source fails" 'let s = URLSession.shared'
   rejects_source "Bonjour in source fails" 'let b = NetServiceBrowser()'
   rejects_source "a DNS call in source fails" 'func d() { getnameinfo(nil, 0, nil, 0, nil, 0, 0) }'
   rejects_source "a host lookup in source fails" 'let a = Host(name: "a.example").addresses'
   rejects_source "AsyncImage in source fails" 'let i = AsyncImage(url: nil)'
+  rejects_source "a networking name in a comment fails" '// Only ModelClient owns URLSession.'
   rejects_source "code after a comment marker in a string fails" \
     'let ok = path.hasPrefix("//") && NSClassFromString("NSURLSession") != nil'
-  echo 'let s = URLSession.shared' >"$REPO/Core/Locked.swift" && chmod 000 "$REPO/Core/Locked.swift"
+  rejects_source "code after a raw string fails" 'let r = #"foo "/*"#; let s = URLSession.shared'
+  rejects_source "code after an interpolated string fails" \
+    'let i = "\("//")"; let s = URLSession.shared'
+  echo 'let s = URLSession.shared' >"$SELF_TEST_DIR/Linked.swift"
+  ln -s "$SELF_TEST_DIR/Linked.swift" "$REPO/Core/Linked.swift"
+  expect 1 "a symlinked source file fails" check_source "$REPO"
+  rm "$REPO/Core/Linked.swift"
+  echo 'let value = 2' >"$REPO/Core/Locked.swift" && chmod 000 "$REPO/Core/Locked.swift"
   expect 2 "an unreadable source file is an error, not a pass" check_source "$REPO"
   rm -f "$REPO/Core/Locked.swift"
-  expect 2 "a failing perl is an error, not a pass" without perl check_source "$REPO"
+  expect 2 "a failing grep is an error, not a pass" without grep check_source "$REPO"
 
-  rejects_binary "URLSession in the app binary fails" net.dylib "$APP/Fake App"
-  rejects_binary "Bonjour in the app binary fails" bonjour.dylib "$APP/Fake App"
-  rejects_binary "a host lookup in the app binary fails" host.dylib "$APP/Fake App"
-  rejects_binary "AsyncImage in the app binary fails" image.dylib "$APP/Fake App"
-  rejects_binary "a networking class named in a string fails" reflect.dylib "$APP/Fake App"
+  rejects_binary "URLSession in the app binary fails" net.dylib "$app/MacOS/Fake App"
+  rejects_binary "Bonjour in the app binary fails" bonjour.dylib "$app/MacOS/Fake App"
+  rejects_binary "a host lookup in the app binary fails" host.dylib "$app/MacOS/Fake App"
+  rejects_binary "AsyncImage in the app binary fails" image.dylib "$app/MacOS/Fake App"
+  rejects_binary "a networking class named in a string fails" reflect.dylib "$app/MacOS/Fake App"
   rejects_binary "URLSession in libCore.a fails" libnet.a "$PRODUCTS/libCore.a"
   rejects_binary "a DNS call in libCore.a fails" libdns.a "$PRODUCTS/libCore.a"
+  rejects_binary "URLSession in another embedded framework fails" net.dylib \
+    "$app/Frameworks/Other.framework/Other"
+  ln -s "$SELF_TEST_DIR/net.dylib" "$app/MacOS/helper"
+  expect 1 "a symlink to a networking binary fails" check_binaries "$PRODUCTS"
+  rm "$app/MacOS/helper"
   expect 2 "a failing otool is an error, not a pass" without otool check_binaries "$PRODUCTS"
   expect 2 "a failing nm is an error, not a pass" without nm check_binaries "$PRODUCTS"
+  expect 2 "a failing file tool is an error, not a pass" without file check_binaries "$PRODUCTS"
   expect 2 "a products folder without binaries fails" check_binaries "$REPO"
 
-  rejects_file "a recording in JSON fails" session.json '[{"t": 1.5, "cursor": {"x": 1}}]'
-  rejects_file "a recording in JSON lines fails" session.jsonl '{"timestamp": 1, "click": "left"}\n'
-  rejects_file "a recording in CSV fails" session.csv 'time_ms,gazeX,gazeY\n1,2,3\n'
-  rejects_file "a recording in TSV fails" session.tsv 'time\tcursorX\tcursorY\n1\t2\t3\n'
-  rejects_file "a recording in a plist fails" session.plist \
-    '<plist version="1.0"><dict><key>time</key><real>1</real><key>cursorX</key><real>2</real></dict></plist>'
-  png "$REPO/docs/capture.dat"
-  git -C "$REPO" add docs/capture.dat
-  expect 1 "an image under a neutral name fails" check_media "$REPO"
-  expect 2 "a failing file tool is an error, not a pass" without file check_media "$REPO"
-  chmod 000 "$REPO/docs/capture.dat"
-  expect 2 "an unreadable tracked file is an error, not a pass" check_media "$REPO"
+  rejects_file "a data file outside Fixtures/ fails" docs/session.json '{"\\u0074ime": 1, "click": 2}'
+  rejects_file "a spreadsheet outside Fixtures/ fails" docs/budget.csv 'month,amount\nJan,10\n'
+  rejects_file "a file with no known type fails" docs/capture.dat 'data'
+  rejects_file "a property list outside the allow list fails" App/Settings.plist '<plist></plist>'
+  png "$REPO/docs/diagram.md" && git -C "$REPO" add docs/diagram.md
+  expect 1 "an image under an allowed name fails" check_files "$REPO"
+  expect 2 "a failing file tool is an error, not a pass" without file check_files "$REPO"
+  chmod 000 "$REPO/docs/diagram.md"
+  expect 2 "an unreadable tracked file is an error, not a pass" check_files "$REPO"
+  git -C "$REPO" rm -q -f --cached docs/diagram.md && rm -f "$REPO/docs/diagram.md"
+  ln -s ../Fixtures/session.json "$REPO/docs/link.md" && git -C "$REPO" add docs/link.md
+  expect 1 "a tracked symlink fails" check_files "$REPO"
 
   [ "$SELF_TEST_FAILED" -eq 0 ] || { echo "self-test failed" >&2; return 1; }
   echo "self-test passed"
@@ -293,7 +271,7 @@ case "${1:-}" in
     [ "${1:-}" != --products ] || [ -n "${2:-}" ] || { sed -n '4,6p' "$0" >&2 && exit 2; }
     status=0
     run check_source "$root"
-    run check_media "$root"
+    run check_files "$root"
     if [ -n "${2:-}" ]; then
       run check_binaries "$2"
     else
