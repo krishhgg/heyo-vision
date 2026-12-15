@@ -290,17 +290,25 @@ public struct GateReadings: Equatable, Sendable {
     return CaptureGate.decide(conditions)
   }
 
+  /// While focus changes are not observed, an element that shows a stop of its own still reports
+  /// it, and so does a read that failed. Anything else stops for the observation.
   private func focusReading(_ live: LiveConditions, under app: Reading<String>, at time: GateTime)
     -> Reading<FocusedElement?>
   {
     guard live.accessibilityTrusted else { return .permissionMissing }
+    let read =
+      focusTicket?.frontmostApp == app ? current(focus, Self.maximumAge, at: time) : .unconfirmed
+    let unobserved: Reading<FocusedElement?>
     switch live.focusObservation {
-    case .observing: break
-    case .pending: return .unconfirmed
-    case .failed: return .unreadable
+    case .observing: return read
+    case .pending: unobserved = .unconfirmed
+    case .failed: unobserved = .unreadable
     }
-    guard focusTicket?.frontmostApp == app else { return .unconfirmed }
-    return current(focus, Self.maximumAge, at: time)
+    switch read {
+    case .known(let element?) where element.showsStop(live.exclusions): return read
+    case .known, .unconfirmed: return unobserved
+    case .permissionMissing, .unreadable: return read
+    }
   }
 
   /// A known reading counts until it is `maximumAge` old. A failed read stops capture whatever its
@@ -369,6 +377,17 @@ public struct GateReadings: Equatable, Sendable {
     focus = nil
     focusTicket = nil
     epoch += 1
+  }
+}
+
+extension FocusedElement {
+  /// Whether the element alone stops capture, as a secure text field, an excluded owner or a part
+  /// that could not be read. The default exclusions apply when the list is not known.
+  fileprivate func showsStop(_ exclusions: Reading<ExclusionList>) -> Bool {
+    let element = checked
+    let list = if case .known(let list) = exclusions { list } else { ExclusionList() }
+    return element.isSecureTextField || !element.isComplete
+      || element.owner.map(list.excludes) == true
   }
 }
 

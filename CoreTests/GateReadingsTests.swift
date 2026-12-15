@@ -730,6 +730,37 @@ struct GateReadingsTests {
     readings.expect(.unconfirmed, at: ms(40, slept: 60))
   }
 
+  // While focus changes are not observed, what the element shows still counts. A known stop is
+  // reported, a read that failed is a fault, and anything else stops for the observation.
+  @Test(arguments: [
+    (
+      FocusObservation.pending, Reading<FocusedElement?>.known(passwordField),
+      CaptureGap.Reason.secureTextField
+    ),
+    (
+      .pending,
+      .known(FocusedElement(role: "AXTextField", subrole: nil, owner: "com.1password.1password")),
+      .excludedApp
+    ),
+    (.pending, .unreadable, .captureFault),
+    (
+      .pending, FocusedElement.reading(role: .absent, subrole: .absent, owner: editor),
+      .captureFault
+    ),
+    (.pending, .known(textArea), .unconfirmed), (.pending, .known(nil), .unconfirmed),
+    (.failed, .known(passwordField), .secureTextField), (.failed, .known(textArea), .captureFault),
+  ])
+  func whileFocusChangesAreNotObservedTheElementStillCounts(
+    _ observation: FocusObservation, _ result: Reading<FocusedElement?>, reason: CaptureGap.Reason
+  ) {
+    var readings = ready()
+    let unobserved = live { $0.focusObservation = observation }
+    readings.expect(observation == .pending ? .unconfirmed : .captureFault, unobserved, at: ms(10))
+    let ticket = readings.startFocusRead(frontmostApp: .known(editor), at: ms(11))
+    readings.finish(ticket, result, kept: true)
+    readings.expect(reason, unobserved, at: ms(12))
+  }
+
   // Times this far apart never occur on a Mac, but arithmetic on them must not trap. The readings
   // are uncertain, so they are discarded, and a sleep notice holds.
   @Test(arguments: [
