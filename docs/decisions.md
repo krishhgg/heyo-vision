@@ -28,10 +28,12 @@ The runner image lists `/Applications/Xcode_26.4.1.app`, which matches the devel
 
 ## What the privacy check can and cannot see
 
-The check matches named networking APIs in source, in symbol tables and in linked frameworks. The list covers URL loading, the Network framework, sockets, DNS, Bonjour, web views and peer-to-peer sessions. It does not catch every way to reach the network, for example `Data(contentsOf:)` with a remote URL. The `verify` run's host log covers that case.
+The check matches named networking APIs in source, in symbol tables, in linked frameworks and in the strings of a binary. The list covers URL loading, the Network framework, sockets, DNS and host lookup, Bonjour, web views, remote images and peer-to-peer sessions.
 
-The source check removes comments first, so a comment may name a networking API. A string literal that names one still fails. In source, `connect`, `bind`, `listen` and `accept` are not matched, because they are ordinary names for a project's own functions. The binary check matches their C symbols.
+The list is a deny list, so it is not proof. It grows when a new route is found. It does not catch an API that loads a remote URL through a general-purpose call, for example `Data(contentsOf:)`, or a framework that talks to a server on the app's behalf. The `verify` run's host log covers those cases.
 
-The media check matches image, video and audio files by extension and by content type. A text data file such as JSON or CSV counts as recorded input when it holds both a timestamp field and an input field such as cursor, click, scroll or gaze. Other data files pass. A recording in a binary format is not recognized, so recordings belong in `Fixtures/` and must be synthetic.
+The source check removes comments first, so a comment may name a networking API. The comment scanner follows nested block comments and knows that a comment marker inside a string is not a comment. A string literal that names a networking API still fails. In source, `connect`, `bind`, `listen` and `accept` are not matched, because they are ordinary names for a project's own functions. The binary check matches their C symbols.
 
-Every check exits with an error when a tool it depends on fails, so a broken tool cannot produce a pass. Section 0, pull request 1.
+The media check matches image, video and audio files by extension and by content type. Recordings are recognized in JSON, JSON lines, CSV, TSV and property lists. A file in one of those formats counts as recorded input when its field names include a time field and an input field such as cursor, click, scroll or gaze. Values are not read, so a spreadsheet that mentions a mouse in a cell passes. A recording in any other format is not recognized, so recordings belong in `Fixtures/` and must be synthetic.
+
+Every check exits with an error when a tool it depends on fails or a file cannot be read, so neither can produce a pass. Section 0, pull request 1.
