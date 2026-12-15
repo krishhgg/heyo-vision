@@ -9,6 +9,7 @@ private let browser = "com.example.browser"
 private let textArea = FocusedElement(role: "AXTextArea", subrole: nil)
 private let unlocked = SessionObservation(onConsole: .boolean(true), screenLocked: .absent)
 private let locked = SessionObservation(onConsole: .boolean(true), screenLocked: .boolean(true))
+private let offConsole = SessionObservation(onConsole: .boolean(false), screenLocked: .absent)
 private let granted: [CaptureStream: StreamAvailability] = [
   .input: .available, .gaze: .available, .screen: .available,
 ]
@@ -151,7 +152,7 @@ struct GateReadingsTests {
   @Test(arguments: [
     (GateEvent.appActivated, CaptureGap.Reason.unconfirmed), (.focusChanged, .unconfirmed),
     (.didWake, .unconfirmed), (.unlocked, .unconfirmed), (.locked, .screenLocked),
-    (.willSleep, .sleep),
+    (.willSleep, .sleep), (.sessionResigned, .unconfirmed), (.sessionActivated, .unconfirmed),
   ])
   func aTransitionDiscardsTheFocusReadingAndAnyReadInFlight(
     _ event: GateEvent, reason: CaptureGap.Reason
@@ -211,14 +212,14 @@ struct GateReadingsTests {
     readings.expect(.permissionMissing, live { $0.accessibilityTrusted = false }, at: ms(23))
   }
 
-  // The Mac wakes, or the screen unlocks, while a read is pending.
-  @Test(arguments: [GateEvent.didWake, .unlocked])
+  // The Mac wakes, the screen unlocks or the session becomes active while a read is pending.
+  @Test(arguments: [GateEvent.didWake, .unlocked, .sessionActivated])
   func aReadPendingAtWakeOrUnlockIsDiscarded(_ event: GateEvent) {
     var readings = ready()
     let ticket = readings.startFocusRead(frontmostApp: .known(editor), at: ms(100))
     readings.note(event, at: ms(150))
     readings.finish(ticket, .known(textArea), kept: false)
-    // Both notices discard the lock reading too, so it has to be read again.
+    // Each notice discards the lock reading too, so it has to be read again.
     #expect(readings.sessionIsDue(at: ms(151)))
     readings.recordSession(unlocked, at: ms(151))
     readings.poll(at: ms(151))
@@ -499,8 +500,8 @@ struct GateReadingsTests {
   }
 
   // Whether the session dictionary reports a real lock has not been checked on hardware, so a
-  // dictionary without the lock key does not end a lock that a notice reported.
-  @Test func aLockNoticeHoldsUntilAnUnlockNoticeWhateverTheDictionarySays() {
+  // dictionary that never showed the lock does not end a lock that a notice reported.
+  @Test func aLockNoticeTheDictionaryNeverConfirmedHoldsUntilAnUnlockNotice() {
     var readings = ready()
     readings.note(.locked, at: ms(10))
     for now in stride(from: Int64(100), through: 10_000, by: Int(interval)) {
@@ -520,16 +521,83 @@ struct GateReadingsTests {
     readings.expect(nil, at: ms(20_014, slept: 9_000))
   }
 
-  @Test func aLockTheDictionaryReportedEndsWhenItReportsAnUnlock() {
+  // An off-console reading says nothing about the screen lock, so it neither confirms nor ends a
+  // lock notice, whichever of the two comes first.
+  @Test(arguments: [true, false])
+  func aLockNoticeHoldsThroughALeaveAndAReturnToTheConsole(noticeFirst: Bool) {
     var readings = ready()
-    readings.note(.locked, at: ms(10))
+    if noticeFirst {
+      readings.note(.locked, at: ms(10))
+      readings.recordSession(offConsole, at: ms(100))
+    } else {
+      readings.recordSession(offConsole, at: ms(10))
+      readings.note(.locked, at: ms(100))
+    }
+    readings.expect(.screenLocked, at: ms(101))
+    readings.recordSession(unlocked, at: ms(200))
+    readings.read(at: ms(201))
+    readings.expect(.screenLocked, at: ms(202))
+  }
+
+  // A dictionary that showed the lock before the notice arrived has not confirmed the notice.
+  @Test func aDictionaryReadingFromBeforeALockNoticeDoesNotConfirmIt() {
+    var readings = ready()
+    readings.recordSession(locked, at: ms(10))
+    readings.note(.locked, at: ms(20))
+    readings.recordSession(unlocked, at: ms(100))
+    readings.read(at: ms(101))
+    readings.expect(.screenLocked, at: ms(102))
+  }
+
+  // Distributed notifications can be lost. A dictionary that showed the lock after the notice
+  // and then shows it gone on the console is evidence that the screen unlocked, so a lost unlock
+  // notice does not keep capture stopped until a relaunch. A lock that only the dictionary
+  // reported ends the same way.
+  @Test(arguments: [(true, false), (true, true), (false, false), (false, true)])
+  func aLockTheDictionaryShowedEndsWhenItShowsTheLockGone(notice: Bool, leavesConsole: Bool) {
+    var readings = ready()
+    if notice { readings.note(.locked, at: ms(10)) }
     readings.recordSession(locked, at: ms(20))
     readings.read(at: ms(21))
     readings.expect(.screenLocked, at: ms(22))
+    if leavesConsole {
+      readings.recordSession(offConsole, at: ms(25))
+      readings.expect(.screenLocked, at: ms(26))
+    }
     readings.recordSession(unlocked, at: ms(30))
     readings.expect(.unconfirmed, at: ms(31))
     readings.read(at: ms(32))
     readings.expect(nil, at: ms(33))
+  }
+
+  // Session activation is a session switching in, which does not show that the screen unlocked.
+  @Test func sessionActivationDoesNotEndALock() {
+    var readings = ready()
+    readings.note(.locked, at: ms(10))
+    readings.note(.sessionResigned, at: ms(20))
+    readings.note(.sessionActivated, at: ms(30))
+    readings.recordSession(unlocked, at: ms(40))
+    readings.read(at: ms(41))
+    readings.expect(.screenLocked, at: ms(42))
+  }
+
+  // Resigning takes the session off the console at once. Becoming active leaves the console
+  // unknown until the next dictionary reading, and neither notice is a screen lock.
+  @Test(arguments: [true, false])
+  func theSessionLeavesTheConsoleAtOnceAndReturnsAtTheNextDictionaryReading(activated: Bool) {
+    var readings = ready()
+    readings.note(.sessionResigned, at: ms(10))
+    readings.read(at: ms(11))
+    readings.expect(.screenLocked, at: ms(12))
+    if activated {
+      readings.note(.sessionActivated, at: ms(20))
+      #expect(readings.sessionIsDue(at: ms(20)))
+      readings.read(at: ms(21))
+      readings.expect(.unconfirmed, at: ms(22))
+    }
+    readings.recordSession(unlocked, at: ms(110))
+    readings.read(at: ms(111))
+    readings.expect(nil, at: ms(112))
   }
 
   @Test func anUnlockNoticeWhileTheDictionaryStillReportsALockKeepsCaptureStopped() {

@@ -37,8 +37,8 @@ public struct GateTime: Equatable, Sendable {
 }
 
 /// A change the app learned of from a notification. A notification only makes the gate react
-/// sooner. The gate stays correct when one is late or never arrives, except for the limits on
-/// focus changes and sleep that `docs/decisions.md` states.
+/// sooner. The gate stays correct when one is late or never arrives, except for the limits that
+/// `docs/decisions.md` states.
 public enum GateEvent: Equatable, Sendable {
   /// Another app became frontmost.
   case appActivated
@@ -48,10 +48,17 @@ public enum GateEvent: Equatable, Sendable {
   case willSleep
   /// The Mac woke.
   case didWake
-  /// The screen locked, or this user's session left the console.
+  /// The screen locked.
   case locked
-  /// The screen unlocked, or this user's session returned to the console.
+  /// The screen unlocked.
   case unlocked
+  /// This user's session stopped being the active one, as at a switch to another user. The
+  /// session is off the console until the next dictionary reading.
+  case sessionResigned
+  /// This user's session became the active one again. That shows neither that it is on the
+  /// console nor that the screen is unlocked, so the console is unknown until the next dictionary
+  /// reading.
+  case sessionActivated
 }
 
 /// Whether the app hears when the focused element changes inside the frontmost app.
@@ -115,8 +122,9 @@ public struct PermissionTicket: Equatable, Sendable {
 /// known reading counts only until its maximum age, measured from when its read started. A read
 /// that failed is kept until a newer reading replaces it, so it reports a fault even when it ran
 /// long. A sleep notice stops capture until there is evidence of a wake, and a lock holds until
-/// there is evidence of an unlock. A wake discards every reading. Time going back discards every
-/// reading and keeps the sleep and the lock. A new boot discards everything.
+/// there is evidence of an unlock. Whether the session is on the console is a separate fact, and
+/// no reading of it adds or ends a lock. A wake discards every reading. Time going back discards
+/// every reading and keeps the sleep and the lock. A new boot discards everything.
 public struct GateReadings: Equatable, Sendable {
   /// How long a known focus or lock reading stays current, counted from when its read started.
   public static let maximumAge = Duration.milliseconds(300)
@@ -135,20 +143,22 @@ public struct GateReadings: Equatable, Sendable {
     var started: GateTime
   }
 
-  /// What showed that the screen is locked. A lock the dictionary reported can end when the
-  /// dictionary reports an unlock. A lock that only a notice reported ends only at an unlock
-  /// notice.
-  private enum LockEvidence: Equatable, Sendable { case notice, dictionary }
+  /// A lock notice that no unlock has ended, and whether a dictionary reading taken after it
+  /// showed the lock.
+  private enum LockNotice: Equatable, Sendable { case unconfirmed, confirmed }
 
   private var focus: Timed<FocusedElement?>?
   /// The ticket of the read that `focus` came from.
   private var focusTicket: FocusTicket?
-  private var session: Timed<Bool>?
+  /// Whether this user's session is off the console, from the dictionary or a notice.
+  private var offConsole: Timed<Bool>?
   private var permissions: Timed<[CaptureStream: StreamAvailability]>?
   /// The serial of the poll that `permissions` came from.
   private var permissionSerial = 0
   private var asleep = false
-  private var lock: LockEvidence?
+  private var lockNotice: LockNotice?
+  /// Whether the last dictionary reading on the console showed the screen locked.
+  private var dictionaryLocked = false
   /// Goes up at every transition. A focus ticket from an earlier epoch is out of date.
   private var epoch = 0
   /// Goes up at a wake, when time goes back and at a new boot. A permission ticket from an
@@ -207,26 +217,31 @@ public struct GateReadings: Equatable, Sendable {
   }
 
   /// Keeps what the session dictionary said, from a read that started at `time`. Nil means that
-  /// the dictionary could not be copied. A change in what it means is a transition, and a lock it
-  /// reports holds until it reports an unlock or an unlock notice arrives.
+  /// the dictionary could not be copied. A change in what it means is a transition. A reading on
+  /// the console that shows the lock confirms a lock notice, and one that shows no lock ends a
+  /// confirmed notice. A reading off the console says nothing about the lock.
   public mutating func recordSession(_ observation: SessionObservation?, at time: GateTime) {
     observe(time)
     let state = observation?.state ?? .unreadable
     if state != lastSession { discardFocus() }
     lastSession = state
     switch state {
-    case .locked, .offConsole: lock = .dictionary
-    case .unlocked: if lock == .dictionary { lock = nil }
-    case .unreadable: break
+    case .locked:
+      dictionaryLocked = true
+      if lockNotice == .unconfirmed { lockNotice = .confirmed }
+    case .unlocked:
+      dictionaryLocked = false
+      if lockNotice == .confirmed { lockNotice = nil }
+    case .offConsole, .unreadable: break
     }
-    session = Timed(reading: state.reading, started: time)
+    offConsole = Timed(reading: state.offConsole, started: time)
   }
 
   /// Whether the lock state should be read again, because there is no reading or the one there is
   /// is at least `readInterval` old.
   public func sessionIsDue(at time: GateTime) -> Bool {
-    guard let session else { return true }
-    return !Self.isYounger(than: Self.readInterval, session.started, at: time)
+    guard let offConsole else { return true }
+    return !Self.isYounger(than: Self.readInterval, offConsole.started, at: time)
   }
 
   /// Applies a transition the app heard of from a notification.
@@ -237,10 +252,12 @@ public struct GateReadings: Equatable, Sendable {
     case .appActivated, .focusChanged: break
     case .willSleep: asleep = true
     case .didWake: wake()
-    case .locked: lock = lock ?? .notice
+    case .locked: lockNotice = .unconfirmed
     case .unlocked:
-      lock = nil
-      session = nil
+      lockNotice = nil
+      offConsole = nil
+    case .sessionResigned: offConsole = Timed(reading: .known(true), started: time)
+    case .sessionActivated: offConsole = nil
     }
   }
 
@@ -264,7 +281,8 @@ public struct GateReadings: Equatable, Sendable {
     let conditions = CaptureConditions(
       frontmostApp: app, exclusions: live.exclusions, secureInput: .known(live.secureInput),
       focusedElement: focusReading(live, under: app, at: time),
-      screenLocked: lock == nil ? current(session, Self.maximumAge, at: time) : .known(true),
+      screenLocked: lockNotice != nil || dictionaryLocked
+        ? .known(true) : current(offConsole, Self.maximumAge, at: time),
       streams: streams, paused: live.paused, asleep: asleep)
     return CaptureGate.decide(conditions)
   }
@@ -330,7 +348,7 @@ public struct GateReadings: Equatable, Sendable {
 
   private mutating func discardReadings() {
     discardFocus()
-    session = nil
+    offConsole = nil
     permissions = nil
     permissionEpoch += 1
   }

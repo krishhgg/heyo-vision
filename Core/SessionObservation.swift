@@ -34,9 +34,9 @@ public struct SessionObservation: Equatable, Sendable {
     self.screenLocked = screenLocked
   }
 
-  /// A session off the console counts as locked whatever its lock field says. A session on the
-  /// console is unlocked only when its lock field is false or absent. Every other combination is
-  /// unreadable.
+  /// A session off the console stops capture whatever its lock field says, and its lock field is
+  /// not read. A session on the console is unlocked only when its lock field is false or absent.
+  /// Every other combination is unreadable.
   var state: SessionState {
     switch (onConsole, screenLocked) {
     case (.boolean(false), _): .offConsole
@@ -51,10 +51,11 @@ public struct SessionObservation: Equatable, Sendable {
 enum SessionState: Equatable, Sendable {
   case unlocked, locked, offConsole, unreadable
 
-  var reading: Reading<Bool> {
+  /// Whether the session is off the console. The lock is a separate fact.
+  var offConsole: Reading<Bool> {
     switch self {
-    case .unlocked: .known(false)
-    case .locked, .offConsole: .known(true)
+    case .unlocked, .locked: .known(false)
+    case .offConsole: .known(true)
     case .unreadable: .unreadable
     }
   }
