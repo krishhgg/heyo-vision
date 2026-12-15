@@ -549,6 +549,37 @@ struct GateReadingsTests {
     readings.expect(.screenLocked, at: ms(102))
   }
 
+  // The read's start time is what orders it against a notice, whenever its result arrives.
+  @Test func aReadThatStartedBeforeALockNoticeDoesNotConfirmItWhenItFinishesLater() {
+    var readings = ready()
+    readings.note(.locked, at: ms(20))
+    readings.recordSession(locked, at: ms(10))
+    readings.recordSession(unlocked, at: ms(30))
+    readings.read(at: ms(31))
+    readings.expect(.screenLocked, at: ms(32))
+  }
+
+  @Test(arguments: [true, false])
+  func aReadThatStartedBeforeTheNewestMomentDoesNotEndALock(notice: Bool) {
+    var readings = ready()
+    if notice { readings.note(.locked, at: ms(10)) }
+    readings.recordSession(locked, at: ms(20))
+    readings.recordSession(unlocked, at: ms(15))
+    readings.poll(at: ms(31))
+    readings.read(at: ms(31))
+    readings.expect(.screenLocked, at: ms(32))
+  }
+
+  @Test func aSessionReadingThatArrivesOutOfOrderIsNotKept() {
+    var readings = ready(at: ms(20))
+    readings.recordSession(unlocked, at: ms(15))
+    readings.poll(at: ms(21))
+    readings.read(at: ms(21))
+    readings.expect(.unconfirmed, at: ms(22))
+    readings.recordSession(unlocked, at: ms(23))
+    readings.expect(nil, at: ms(24))
+  }
+
   // Distributed notifications can be lost. A dictionary that showed the lock after the notice
   // and then shows it gone on the console is evidence that the screen unlocked, so a lost unlock
   // notice does not keep capture stopped until a relaunch. A lock that only the dictionary

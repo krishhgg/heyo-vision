@@ -224,10 +224,17 @@ public struct GateReadings: Equatable, Sendable {
   /// Keeps what the session dictionary said, from a read that started at `time`. Nil means that
   /// the dictionary could not be copied. A change in what it means is a transition. A reading on
   /// the console that shows the lock confirms a lock notice, and one that shows no lock ends a
-  /// confirmed notice. A reading off the console says nothing about the lock.
+  /// confirmed notice. A reading off the console says nothing about the lock. A read that started
+  /// before the newest moment the gate has seen may have sampled the dictionary before a notice.
+  /// It can show a lock, it discards every reading, and it is not kept.
   public mutating func recordSession(_ observation: SessionObservation?, at time: GateTime) {
-    observe(time)
     let state = observation?.state ?? .unreadable
+    if let latest, latest.boot == time.boot, time.nanoseconds < latest.nanoseconds {
+      discardReadings()
+      if state == .locked { dictionaryLocked = true }
+      return
+    }
+    observe(time)
     if state != lastSession { discardFocus() }
     lastSession = state
     switch state {
