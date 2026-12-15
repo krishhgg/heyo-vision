@@ -7,12 +7,13 @@ import Foundation
 /// followed by a dot, so a password manager's helpers, such as `com.bitwarden.desktop.helper`,
 /// are covered too.
 public struct ExclusionList: Equatable, Sendable {
-  /// Passwords, Keychain Access, Notification Center and the password managers whose Mac bundle
-  /// IDs are known. No list of them can be complete, so the user can add more.
+  /// Passwords, Keychain Access, Notification Center, the login window and the password managers
+  /// whose Mac bundle IDs are known. No list of them can be complete, so the user can add more.
   public static let defaults = [
     "com.apple.Passwords",
     "com.apple.keychainaccess",
     "com.apple.notificationcenterui",
+    "com.apple.loginwindow",  // Frontmost while the screen is locked
     "com.1password.1password",  // 1Password 8
     "com.agilebits.onepassword7",  // 1Password 7
     "com.agilebits.onepassword4",  // 1Password 4

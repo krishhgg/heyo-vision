@@ -691,6 +691,22 @@ struct GateReadingsTests {
     readings.expect(.secureInput, live { $0.secureInput = true }, at: ms(3))
   }
 
+  // The login window is frontmost while the screen is locked. The frontmost app is read at every
+  // decision, so the first decision after the login window comes up stops.
+  @Test func theLoginWindowStopsEveryStream() {
+    #expect(ExclusionList().excludes("com.apple.loginwindow"))
+    var readings = ready()
+    readings.expect(.excludedApp, frontmost("com.apple.loginwindow"), at: ms(10))
+  }
+
+  // An app switch makes the lock reading due, so the next decision reads the dictionary first.
+  @Test func anAppSwitchMakesTheLockReadingDueAtOnce() {
+    var readings = ready()
+    #expect(!readings.sessionIsDue(at: ms(10)))
+    readings.note(.appActivated, at: ms(10))
+    #expect(readings.sessionIsDue(at: ms(10)))
+  }
+
   @Test func eachIntervalLeavesRoomBeforeItsReadingExpires() {
     #expect(GateReadings.readInterval * 3 <= GateReadings.maximumAge)
     #expect(GateReadings.permissionInterval * 3 <= GateReadings.permissionMaximumAge)

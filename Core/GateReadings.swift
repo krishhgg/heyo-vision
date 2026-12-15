@@ -40,7 +40,7 @@ public struct GateTime: Equatable, Sendable {
 /// sooner. The gate stays correct when one is late or never arrives, except for the limits that
 /// `docs/decisions.md` states.
 public enum GateEvent: Equatable, Sendable {
-  /// Another app became frontmost.
+  /// Another app became frontmost. The lock reading falls due at once.
   case appActivated
   /// The focused element changed inside the frontmost app.
   case focusChanged
@@ -249,7 +249,7 @@ public struct GateReadings: Equatable, Sendable {
     observe(time)
     discardFocus()
     switch event {
-    case .appActivated, .focusChanged: break
+    case .focusChanged: break
     case .willSleep: asleep = true
     case .didWake: wake()
     case .locked: lockNotice = .unconfirmed
@@ -257,7 +257,7 @@ public struct GateReadings: Equatable, Sendable {
       lockNotice = nil
       offConsole = nil
     case .sessionResigned: offConsole = Timed(reading: .known(true), started: time)
-    case .sessionActivated: offConsole = nil
+    case .appActivated, .sessionActivated: offConsole = nil
     }
   }
 
