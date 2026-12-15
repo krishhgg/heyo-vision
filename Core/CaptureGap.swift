@@ -5,7 +5,7 @@ public struct CaptureGap: RecordPayload, Codable {
 
   /// Why capture stopped. The raw values are written to disk and never change.
   public enum Reason: String, Codable, CaseIterable, Sendable {
-    case excludedApp  // An excluded app was frontmost.
+    case excludedApp  // An excluded app was frontmost or owned the focused element.
     case secureInput  // Secure event input was on.
     case secureTextField  // The focused element was a secure text field.
     case userPaused  // The user paused the app from the menu.
@@ -14,6 +14,7 @@ public struct CaptureGap: RecordPayload, Codable {
     case cameraInUse  // Another app took the camera.
     case permissionMissing  // The stream's permission was missing.
     case captureFault  // The stream stopped with an error.
+    case unconfirmed  // The gate had no current reading of a condition, as after an app switch.
   }
 
   public var stream: CaptureStream

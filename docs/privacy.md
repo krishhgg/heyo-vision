@@ -9,8 +9,8 @@ This is the reference for what the app captures, writes to disk and sends to a m
 3. The app never reads the value or the label of an Accessibility element. It reads the focused element's role and subrole, which is how it detects a secure text field.
 4. Key events are stored as categories, never characters.
 5. Capture of every input stops while any of these is true: an excluded app is frontmost, secure event input is on, the focused element is a secure text field, or the user has paused the app from the menu. This holds from the first build that records anything.
-6. Screen frames come through a ScreenCaptureKit content filter built as an include list. An app enters the list only if it is not excluded. The filter is rebuilt when the set of running apps changes, and a newly launched app is absent from frames until then. The default exclusions cover password managers, Passwords, Keychain Access and Notification Center. This app's own windows are never included. The user can add exclusions.
-7. What stays visible: everything in an allowed app, including a private browser window and a web page that shows a password in plain text. The app cannot tell these apart from other pages. The permission screen says so.
+6. Screen frames come through a ScreenCaptureKit content filter built as an include list. An app enters the list only if it is not excluded. The filter is rebuilt when the set of running apps changes, and a newly launched app is absent from frames until then. The default exclusions cover Passwords, Keychain Access, Notification Center and the password managers listed in `Core/ExclusionList.swift`. No list of password managers is complete, so one that is missing is covered only by the secure input and secure text field stops until the user adds it. This app's own windows are never included. The user will be able to add exclusions in the settings, which do not exist yet.
+7. What stays visible: everything in an allowed app, including a private browser window and a web page that shows a password in plain text. The app cannot tell these apart from other pages. The permission screen will say so.
 
 ## What the app writes to disk
 
@@ -45,6 +45,6 @@ Nothing else is sent. Camera frames, raw gaze estimates, cursor paths, numeric l
 - CI fails if a networking symbol appears in `Core` or `App`. The check reads the source and each target's built binary, because `URLSession` needs no special import. `scripts/check-privacy.sh` runs this check today.
 - CI fails if an image, a video or a recorded input stream is committed outside the synthetic fixtures folder (`Fixtures/`) and the app's asset catalog (`App/Assets.xcassets/`). Fixtures are synthetic. `scripts/check-privacy.sh` runs this check today.
 - The `verify` run records every host the app contacts. Until a provider exists it fails on any host. After that it fails on any host outside the provider's. This arrives with the app shell pull request.
-- Replay tests feed synthetic secrets through the capture gate and the filter rules and check that nothing reaches the buffer or the logs. These arrive with the capture gate.
+- Replay tests will feed synthetic secrets through the capture gate and the filter rules and check that nothing reaches the buffer or the logs. They arrive with the first input source and the screen filter, because nothing records yet. Today the gate's unit tests check its decision for each stop.
 
 `docs/decisions.md` lists what these checks cannot see. CI also runs `scripts/check-privacy.sh --self-test`, which plants one violation of each kind in a temporary folder and fails if the checks miss it.

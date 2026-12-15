@@ -151,7 +151,7 @@ struct RecordTests {
     #expect(try streams.map(decode) == CaptureStream.allCases)
     let reasons = [
       "excludedApp", "secureInput", "secureTextField", "userPaused", "sleep", "screenLocked",
-      "cameraInUse", "permissionMissing", "captureFault",
+      "cameraInUse", "permissionMissing", "captureFault", "unconfirmed",
     ]
     #expect(try reasons.map(decode) == CaptureGap.Reason.allCases)
     for reason in CaptureGap.Reason.allCases {
