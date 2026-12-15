@@ -183,8 +183,8 @@ final class LiveCaptureGate {
       (workspace, NSWorkspace.didActivateApplicationNotification, .appActivated),
       (workspace, NSWorkspace.willSleepNotification, .willSleep),
       (workspace, NSWorkspace.didWakeNotification, .didWake),
-      (workspace, NSWorkspace.sessionDidResignActiveNotification, .locked),
-      (workspace, NSWorkspace.sessionDidBecomeActiveNotification, .unlocked),
+      (workspace, NSWorkspace.sessionDidResignActiveNotification, .sessionResigned),
+      (workspace, NSWorkspace.sessionDidBecomeActiveNotification, .sessionActivated),
       (distributed, Notification.Name("com.apple.screenIsLocked"), .locked),
       (distributed, Notification.Name("com.apple.screenIsUnlocked"), .unlocked),
     ]
