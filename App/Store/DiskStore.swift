@@ -104,24 +104,37 @@ public actor DiskStore {
     return Payload.kind
   }
 
-  /// Copies the logs, the counts and the captured items into `destination`, a folder that must
-  /// not exist yet, in the store's own layout. A destination whose path, with symlinks resolved,
-  /// starts with the root's path is refused. If the copy fails, it tries to remove the partial
-  /// copy.
+  /// Copies the logs, the counts and the captured items into `destination`, a new folder in the
+  /// store's own layout, with folders at 0700 and files at 0600. The folder that will hold
+  /// `destination` must exist and must not be the root or inside it, which is decided by
+  /// identity, so a symlink or a different spelling of the root's path is refused too. The store
+  /// is only read. If the copy fails, it removes what it copied, and if that fails it throws
+  /// `exportNotRemoved` with the path that remains.
   public func export(to destination: URL) throws {
-    let store = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-    guard !destination.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(store) else {
-      throw StoreError.destinationInsideStore
+    let name = destination.lastPathComponent
+    guard !name.isEmpty, name != ".", name != "..", name != "/" else {
+      throw StoreError.badName(name)
     }
-    try files.createDirectory(
-      at: destination, withIntermediateDirectories: false,
-      attributes: [.posixPermissions: 0o700])
+    let parent = try Folder.open(destination.deletingLastPathComponent().path, followingLink: true)
+    let store = try top.identity()
+    var folder = parent
+    var identity = try folder.identity()
+    // Walks up through each parent folder to the top of the file system, whose parent is itself.
+    while identity != store {
+      let up = try folder.folder("..")
+      let above = try up.identity()
+      if above == identity { break }
+      (folder, identity) = (up, above)
+    }
+    guard identity != store else { throw StoreError.destinationInsideStore }
+    guard mkdirat(parent.descriptor, name, 0o700) == 0 else { throw parent.failure(name) }
     do {
-      for folder in [logs, captured] {
-        try files.copyItem(at: folder, to: destination.appending(path: folder.lastPathComponent))
-      }
+      let copy = try parent.folder(name)
+      for source in ["logs", "captured"] { try top.copy(source, into: copy) }
     } catch {
-      try? files.removeItem(at: destination)
+      do { try parent.remove(name) } catch {
+        throw StoreError.exportNotRemoved(destination.path)
+      }
       throw error
     }
   }
@@ -175,6 +188,8 @@ public enum StoreError: Error, Equatable {
   case unreadableRecord(String)
   case itemExists(String)
   case destinationInsideStore
+  /// A failed export could not remove what it copied. The path is what remains.
+  case exportNotRemoved(String)
   /// Another store holds the root open.
   case rootInUse
   /// A symlink, a special file, a file with more than one link, a file where a folder belongs, or

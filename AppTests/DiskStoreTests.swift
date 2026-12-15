@@ -771,11 +771,60 @@ struct DiskStoreTests {
           exported["logs/2026-12-15/captureGap.jsonl"]
             == before["logs/2026-12-15/captureGap.jsonl"])
         #expect(exported["captured/crop-3.png/crop-3.png"] == .some(.some(syntheticImage(3))))
-        await #expect(throws: (any Error).self) { try await store.export(to: destination) }
+        await #expect(throws: POSIXError(.EEXIST)) { try await store.export(to: destination) }
         await #expect(throws: StoreError.destinationInsideStore) {
           try await store.export(to: root.appending(path: "captured/export"))
         }
+        await #expect(throws: POSIXError(.EEXIST)) {
+          try await store.export(to: root.deletingLastPathComponent())
+        }
         #expect(try snapshot(root) == before)
+      }
+    }
+  }
+
+  @Test func exportsCopiesWithPrivateModes() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(3), id: "crop-3.png", created: time(try noon()))
+        try setMode(0o644, of: log("captureGap", on: "2026-12-15", in: root))
+        try setMode(0o755, of: root.appending(path: "captured/crop-3.png"))
+        try setMode(0o755, of: root.appending(path: "logs"))
+        let destination = outside.appending(path: "Export")
+        try await store.export(to: destination)
+        #expect(try expectPrivateModes(under: destination) == 9)
+      }
+    }
+  }
+
+  @Test func refusesAnExportIntoTheStoreThroughAnotherPath() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        try await store.put(syntheticImage(3), id: "crop-3.png", created: time(try noon()))
+        let before = try snapshot(root)
+        let link = outside.appending(path: "link")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: root)
+        let capitalized = root.deletingLastPathComponent().appending(path: "STORE")
+        var aliases = [link.appending(path: "backup"), link.appending(path: "captured/backup")]
+        // A volume that ignores case finds the root under another spelling.
+        if fileManager.fileExists(atPath: capitalized.path) {
+          aliases.append(capitalized.appending(path: "backup"))
+        }
+        for alias in aliases {
+          await #expect(throws: StoreError.destinationInsideStore) {
+            try await store.export(to: alias)
+          }
+        }
+        #expect(try snapshot(root) == before)
+        try await store.deleteAll()
+        #expect(try snapshot(root).keys.sorted() == emptyLayout)
+
+        // A folder next to the root whose name starts with the root's name is outside the store.
+        let sibling = root.deletingLastPathComponent().appending(path: "Store2")
+        try fileManager.createDirectory(at: sibling, withIntermediateDirectories: false)
+        try await store.export(to: sibling.appending(path: "backup"))
+        try fileManager.removeItem(at: sibling)
       }
     }
   }
@@ -790,18 +839,29 @@ struct DiskStoreTests {
           at: locked, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
         defer { try? setMode(0o700, of: locked) }
         let destination = locked.appending(path: "Export")
-        await #expect(throws: (any Error).self) { try await store.export(to: destination) }
+        await #expect(throws: POSIXError(.EACCES)) { try await store.export(to: destination) }
         #expect(!fileManager.fileExists(atPath: destination.path))
         #expect(try snapshot(root) == before)
+      }
+    }
+  }
 
-        // A copy that fails partway removes what it copied.
-        let unreadable = log("captureGap", on: "2026-12-15", in: root)
-        try setMode(0o000, of: unreadable)
-        let partial = outside.appending(path: "Partial")
-        await #expect(throws: (any Error).self) { try await store.export(to: partial) }
-        try setMode(0o600, of: unreadable)
-        #expect(!fileManager.fileExists(atPath: partial.path))
-        #expect(try snapshot(root) == before)
+  @Test func aFailedExportRemovesEverythingItCopied() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(5), id: "crop-5.png", created: time(try noon()))
+        let day = root.appending(path: "logs/2026-12-15")
+        let capture = root.appending(path: "captured/crop-5.png/crop-5.png")
+        try setMode(0o500, of: day)
+        try setMode(0o000, of: capture)
+        defer {
+          try? setMode(0o700, of: day)
+          try? setMode(0o600, of: capture)
+        }
+        let destination = outside.appending(path: "Export")
+        await #expect(throws: POSIXError(.EACCES)) { try await store.export(to: destination) }
+        #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == [])
       }
     }
   }

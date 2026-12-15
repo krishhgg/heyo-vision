@@ -46,6 +46,13 @@ final class Folder {
     throw failure(name)
   }
 
+  /// The device and inode numbers of this folder.
+  func identity() throws -> [UInt64] {
+    var status = stat()
+    guard fstat(descriptor, &status) == 0 else { throw failure("") }
+    return [UInt64(UInt32(bitPattern: status.st_dev)), status.st_ino]
+  }
+
   /// The names of the entries in this folder.
   func names() throws -> [String] {
     let copy = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
@@ -153,6 +160,22 @@ final class Folder {
       let mode: mode_t = type == S_IFDIR ? 0o700 : 0o600
       if status.st_mode & 0o7777 != mode { try setMode(of: name, to: mode) }
       if type == S_IFDIR { try folder(name).restrictModes(depth: depth - 1) }
+    }
+  }
+
+  /// Copies the entry `name` and everything in it into `target`, with folders at 0700 and files
+  /// at 0600 whatever their modes here. A symlink or a special file is refused.
+  func copy(_ name: String, into target: Folder) throws {
+    guard let status = try status(of: name) else { return }
+    switch status.st_mode & S_IFMT {
+    case S_IFDIR:
+      let source = try folder(name)
+      let copy = try target.folder(name, create: true)
+      for entry in try source.names() { try source.copy(entry, into: copy) }
+    case S_IFREG:
+      try target.create(name, contents: read(name))
+    default:
+      throw StoreError.unsupportedEntry(subpath(name))
     }
   }
 
