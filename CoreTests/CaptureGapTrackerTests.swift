@@ -18,6 +18,7 @@ private let allowed = CaptureGate.decide(clearConditions())
 private let paused = CaptureGate.decide(conditions { $0.paused = true })
 private let secureInput = CaptureGate.decide(conditions { $0.secureInput = .known(true) })
 private let cameraTaken = CaptureGate.decide(conditions { $0.streams[.gaze] = .cameraInUse })
+private let unconfirmed = CaptureGate.decide(conditions { $0.focusedElement = .unconfirmed })
 
 /// One gap on every stream.
 private func gaps(_ reason: CaptureGap.Reason, _ start: RecordTime, _ end: RecordTime)
@@ -80,6 +81,23 @@ struct CaptureGapTrackerTests {
     #expect(tracker.latest == at(5))
     #expect(tracker.open.count == 4)
     #expect(tracker.apply(allowed, at: at(7)) == gaps(.userPaused, at(5), at(7)))
+  }
+
+  // Two short unconfirmed stops, as after two focus changes, with capture allowed for one
+  // millisecond between them.
+  @Test func twoUnconfirmedStopsWithABriefAllowedMomentBetweenThemAreTwoGaps() {
+    func ms(_ milliseconds: Int64) -> RecordTime {
+      RecordTime(
+        boot: bootA, monotonic: MonotonicTime(nanoseconds: milliseconds * 1_000_000),
+        date: Date(timeIntervalSince1970: 1_797_292_800 + Double(milliseconds) / 1000))
+    }
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(allowed, at: ms(1_000))
+    #expect(tracker.apply(unconfirmed, at: ms(1_010)).isEmpty)
+    #expect(tracker.apply(allowed, at: ms(1_014)) == gaps(.unconfirmed, ms(1_010), ms(1_014)))
+    #expect(tracker.apply(unconfirmed, at: ms(1_015)).isEmpty)
+    #expect(tracker.apply(allowed, at: ms(1_019)) == gaps(.unconfirmed, ms(1_015), ms(1_019)))
+    #expect(tracker.open.isEmpty)
   }
 
   @Test func decisionsAtTheSameInstantApplyInTheOrderTheyArrive() {
