@@ -42,6 +42,10 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: $(APP_DISPLAY_NAME)
         INFOPLIST_KEY_LSUIElement: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        # macOS shows this when it asks for the camera, and stops an app that asks without it.
+        INFOPLIST_KEY_NSCameraUsageDescription: >-
+          The app estimates where you look from camera frames. Frames stay in memory and are
+          never saved or sent.
   CoreTests:
     type: bundle.unit-test
     platform: macOS

@@ -81,6 +81,16 @@ public struct ExclusionList: Equatable, Sendable {
     return .known(ExclusionList(ids: ids))
   }
 
+  /// Whether an app may enter the screen filter's include list. It enters only when its bundle
+  /// ID is a well-formed name, is not excluded, and is not this app's own ID or one that starts
+  /// with it followed by a dot.
+  public func admitsToScreenFilter(_ bundleID: String, ownBundleID: String) -> Bool {
+    guard bundleID.isWellFormedName, !excludes(bundleID) else { return false }
+    let id = bundleID.lowercased()
+    let own = ownBundleID.lowercased()
+    return id != own && !id.hasPrefix(own + ".")
+  }
+
   public func excludes(_ bundleID: String) -> Bool {
     var candidate = Substring(bundleID.lowercased())
     while true {
