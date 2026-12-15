@@ -331,10 +331,13 @@ struct GateReadingsTests {
     let early = try #require(
       GateTime(boot: bootA, continuous: 100, uptimeBefore: 99, uptimeAfter: 103))
     #expect(early.sleptNanoseconds == 0)
-    #expect(early.host == MonotonicTime(nanoseconds: 100))
+    // The host time is the midpoint of the uptime reads, not the earlier continuous read.
+    #expect(early.nanoseconds == 101)
+    #expect(early.host == MonotonicTime(nanoseconds: 101))
     let atLimit = try #require(
       GateTime(boot: bootA, continuous: 100, uptimeBefore: 100 + limit, uptimeAfter: 100 + limit))
     #expect(atLimit.sleptNanoseconds == 0)
+    #expect(atLimit.host == MonotonicTime(nanoseconds: 100 + Int64(limit)))
     let past = GateTime(
       boot: bootA, continuous: 100, uptimeBefore: 101 + limit, uptimeAfter: 101 + limit)
     #expect(past == nil)
@@ -971,6 +974,8 @@ struct GateReadingsTests {
     let past = UInt64(Int64.max) + 1
     #expect(GateTime(boot: bootA, continuous: past, uptimeBefore: 0, uptimeAfter: 0) == nil)
     #expect(GateTime(boot: bootA, continuous: .max, uptimeBefore: .max, uptimeAfter: .max) == nil)
+    #expect(
+      GateTime(boot: bootA, continuous: past - 1, uptimeBefore: past, uptimeAfter: past) == nil)
     #expect(
       GateTime(boot: bootA, continuous: 0, uptimeBefore: limit + 1, uptimeAfter: limit + 1) == nil)
     var readings = GateReadings()

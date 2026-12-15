@@ -20,21 +20,22 @@ public struct GateTime: Sendable {
 extension GateTime {
   /// Builds a time from one continuous clock read taken between two uptime reads, in nanoseconds.
   /// The time slept is measured against the midpoint of the uptime reads, so it is off by at most
-  /// half their span. A time slept down to minus `measurementLimit`, as just after boot, counts as
-  /// zero. Returns nil when the span or a larger shortfall passes `measurementLimit`, or when the
-  /// continuous read does not fit in an `Int64`.
+  /// half their span. Just after boot the midpoint can read past the continuous clock. When it
+  /// does so by `measurementLimit` or less, the time is the midpoint and the time slept is zero,
+  /// so `host` is always the midpoint. Returns nil when the span or a larger shortfall passes
+  /// `measurementLimit`, or when the time does not fit in an `Int64`.
   public init?(boot: UUID, continuous: UInt64, uptimeBefore: UInt64, uptimeAfter: UInt64) {
     let limit = UInt64(Self.measurementLimit.nanoseconds)
-    guard uptimeBefore <= uptimeAfter, uptimeAfter - uptimeBefore <= limit,
-      let elapsed = Int64(exactly: continuous)
-    else { return nil }
+    guard uptimeBefore <= uptimeAfter, uptimeAfter - uptimeBefore <= limit else { return nil }
     let uptime = uptimeBefore + (uptimeAfter - uptimeBefore) / 2
-    guard uptime <= continuous || uptime - continuous <= limit else { return nil }
-    let slept = Int64(continuous - min(uptime, continuous))
-    self.init(boot: boot, nanoseconds: elapsed, sleptNanoseconds: slept)
+    guard uptime <= continuous || uptime - continuous <= limit,
+      let elapsed = Int64(exactly: max(continuous, uptime))
+    else { return nil }
+    self.init(boot: boot, nanoseconds: elapsed, sleptNanoseconds: elapsed - Int64(uptime))
   }
 
   /// The same moment on the host clock, which stops during sleep and which sample timestamps use.
+  /// It is the midpoint of the two uptime reads the time was made from.
   public var host: MonotonicTime { MonotonicTime(nanoseconds: nanoseconds - sleptNanoseconds) }
 }
 
