@@ -4,13 +4,19 @@ import Foundation
 /// Keeps the app's numeric logs, daily counts and captured contexts and answers under one root
 /// folder that belongs to the store alone.
 ///
-/// The root is marked excluded from Time Machine, and the mark is restored each time the store
-/// opens. Folders are 0700 and files 0600. Every method runs on the actor, so disk work stays off
-/// the main actor and two calls from different tasks run one after the other. Only one store at a
-/// time may use a root folder.
+/// The store holds the root open and locked for its whole life, so a second store on the same
+/// root, in this process or another, fails to open until the first is released. Each open marks
+/// the root excluded from Time Machine, refuses a symlink or a special file anywhere under it,
+/// and sets every folder to 0700 and every file to 0600. Every method runs on the actor without
+/// suspending, so two calls from different tasks run one after the other and disk work stays off
+/// the main actor.
 public actor DiskStore {
   public nonisolated let root: URL
   let boundary: DayBoundary
+  /// The payload kinds the store holds, by kind name.
+  let kinds: [String: Kind]
+  /// The root folder, held open and locked until the store is released.
+  let top: Folder
 
   var logs: URL { root.appending(path: "logs", directoryHint: .isDirectory) }
   var captured: URL { root.appending(path: "captured", directoryHint: .isDirectory) }
@@ -19,18 +25,51 @@ public actor DiskStore {
   var staging: URL { root.appending(path: "staging", directoryHint: .isDirectory) }
   var files: FileManager { .default }
 
+  /// One payload kind: its type and a check that a log line reads back as one of its records.
+  struct Kind: Sendable {
+    let type: ObjectIdentifier
+    let isReadable: @Sendable (Data) -> Bool
+  }
+
   /// Opens the store at `root`, a folder only the store uses, such as one inside the app's
   /// Application Support folder. Days in the logs and counts end at midnight in `boundary`.
-  public init(root: URL, boundary: DayBoundary) async throws {
+  /// `kinds` lists every payload type the store holds. Their kind names must be distinct even
+  /// when case is ignored.
+  public init(root: URL, boundary: DayBoundary, kinds: [any RecordPayload.Type]) async throws {
+    var registry: [String: Kind] = [:]
+    var folded = Set<String>()
+    for type in kinds {
+      let (name, kind) = Self.entry(type)
+      guard folded.insert(try checkedName(name).lowercased()).inserted else {
+        throw StoreError.duplicateKind(name)
+      }
+      registry[name] = kind
+    }
+    try FileManager.default.createDirectory(
+      at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if mkdir(root.path, 0o700) != 0, errno != EEXIST { throw Folder.failure(errno, root.path) }
+    let top = try Folder.open(root.path, followingLink: false, label: "")
+    guard flock(top.descriptor, LOCK_EX | LOCK_NB) == 0 else {
+      throw errno == EWOULDBLOCK ? StoreError.rootInUse : top.failure("")
+    }
     self.root = root
     self.boundary = boundary
+    self.kinds = registry
+    self.top = top
     try prepare()
   }
 
-  /// Creates the folders, restores their modes and the backup exclusion, and finishes any write
-  /// or delete-all that a crash interrupted by emptying the staging folder.
+  private static func entry<Payload: RecordPayload>(_ type: Payload.Type) -> (String, Kind) {
+    let isReadable: @Sendable (Data) -> Bool = {
+      (try? RecordCoding.decode(Payload.self, from: $0)) != nil
+    }
+    return (Payload.kind, Kind(type: ObjectIdentifier(type), isReadable: isReadable))
+  }
+
+  /// Marks the root excluded from Time Machine, empties the staging folder, which also finishes a
+  /// delete-all that a crash interrupted, sets private modes on everything under the root and
+  /// creates missing folders. A symlink or a special file anywhere under the root stops the open.
   func prepare() throws {
-    try makeFolder(root)
     var url = root
     url.removeAllCachedResourceValues()
     if try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
@@ -38,13 +77,16 @@ public actor DiskStore {
       values.isExcludedFromBackup = true
       try url.setResourceValues(values)
     }
-    if files.fileExists(atPath: staging.path) {
-      try files.removeItem(at: staging)
-    }
-    for folder in [root, logs, captured, staging] {
-      try makeFolder(folder)
-      try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
-    }
+    try top.remove("staging")
+    guard fchmod(top.descriptor, 0o700) == 0 else { throw top.failure("") }
+    try top.restrictModes()
+    for name in ["logs", "captured", "staging"] { _ = try layout(name) }
+  }
+
+  /// One of the store's folders directly under the root, created if it is missing. `staging`
+  /// holds whole files and item folders until they are renamed into place.
+  func layout(_ name: String) throws -> Folder {
+    try top.folder(name, create: true)
   }
 
   /// Copies the logs, the counts and the captured items into `destination`, a folder that must
@@ -133,8 +175,14 @@ public enum UnreadCause: Hashable, Sendable {
 public enum StoreError: Error, Equatable {
   /// A kind or an item identifier that cannot be used as a file name.
   case badName(String)
+  /// Two kinds whose names differ only in case, or the same kind twice.
+  case duplicateKind(String)
   case itemExists(String)
   case destinationInsideStore
+  /// Another store holds the root open.
+  case rootInUse
+  /// A symlink, a special file, or a file where a folder belongs, at this path under the root.
+  case unsupportedEntry(String)
 }
 
 /// Kinds and item identifiers become file names, so a name must start with a letter or a digit

@@ -1,0 +1,115 @@
+import Foundation
+
+/// A folder the store holds open. Each operation names one entry directly inside it and never
+/// follows a symlink, so the store reaches only folders it opened itself. The descriptor closes
+/// when the value is released.
+final class Folder {
+  let descriptor: Int32
+  /// The folder's path under the store's root, or a full path outside it, for error messages.
+  let path: String
+
+  private init(descriptor: Int32, path: String) {
+    self.descriptor = descriptor
+    self.path = path
+  }
+
+  deinit { close(descriptor) }
+
+  /// Opens the folder at a full path. Unless `followingLink` is set, the last component must not
+  /// be a symlink. Errors inside the folder name paths under `label`.
+  static func open(_ path: String, followingLink: Bool, label: String? = nil) throws -> Folder {
+    let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (followingLink ? 0 : O_NOFOLLOW)
+    let descriptor = Darwin.open(path, flags)
+    guard descriptor >= 0 else { throw failure(errno, path) }
+    return Folder(descriptor: descriptor, path: label ?? path)
+  }
+
+  /// Opens the folder `name`, and first creates it at 0700 if `create` is set.
+  func folder(_ name: String, create: Bool = false) throws -> Folder {
+    if create, mkdirat(descriptor, name, 0o700) != 0, errno != EEXIST { throw failure(name) }
+    let child = openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard child >= 0 else { throw failure(name) }
+    return Folder(descriptor: child, path: subpath(name))
+  }
+
+  /// The entry `name` as it is, without following a symlink, or nil when there is none.
+  func status(of name: String) throws -> stat? {
+    var status = stat()
+    if fstatat(descriptor, name, &status, AT_SYMLINK_NOFOLLOW) == 0 { return status }
+    if errno == ENOENT { return nil }
+    throw failure(name)
+  }
+
+  /// The names of the entries in this folder.
+  func names() throws -> [String] {
+    let copy = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard copy >= 0 else { throw failure("") }
+    guard let stream = fdopendir(copy) else {
+      let error = failure("")
+      close(copy)
+      throw error
+    }
+    defer { closedir(stream) }
+    var names: [String] = []
+    while true {
+      errno = 0
+      guard let entry = readdir(stream) else { break }
+      let name = withUnsafeBytes(of: entry.pointee.d_name) {
+        String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+      }
+      if name != "." && name != ".." { names.append(name) }
+    }
+    guard errno == 0 else { throw failure("") }
+    return names
+  }
+
+  /// Removes the entry `name` and everything in it. A symlink is removed and never followed.
+  func remove(_ name: String) throws {
+    guard let status = try status(of: name) else { return }
+    let isFolder = status.st_mode & S_IFMT == S_IFDIR
+    if isFolder {
+      if status.st_mode & 0o700 != 0o700 { try setMode(of: name, to: 0o700) }
+      let child = try folder(name)
+      for entry in try child.names() { try child.remove(entry) }
+    }
+    guard unlinkat(descriptor, name, isFolder ? AT_REMOVEDIR : 0) == 0 else {
+      throw failure(name)
+    }
+  }
+
+  /// Sets every folder inside this one to 0700 and every file to 0600, all the way down. A
+  /// symlink or a special file anywhere inside is refused.
+  func restrictModes() throws {
+    for name in try names() {
+      guard let status = try status(of: name) else { continue }
+      let type = status.st_mode & S_IFMT
+      guard type == S_IFDIR || type == S_IFREG else {
+        throw StoreError.unsupportedEntry(subpath(name))
+      }
+      let mode: mode_t = type == S_IFDIR ? 0o700 : 0o600
+      if status.st_mode & 0o7777 != mode { try setMode(of: name, to: mode) }
+      if type == S_IFDIR { try folder(name).restrictModes() }
+    }
+  }
+
+  func setMode(of name: String, to mode: mode_t) throws {
+    guard fchmodat(descriptor, name, mode, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure(name) }
+  }
+
+  func subpath(_ name: String) -> String {
+    name.isEmpty ? path : path.isEmpty ? name : path + "/" + name
+  }
+
+  /// The error for the call on `name` that just failed.
+  func failure(_ name: String) -> any Error {
+    let code = errno
+    return Folder.failure(code, subpath(name))
+  }
+
+  /// A symlink where the store expected a file or a folder, or a file where it expected a folder,
+  /// is an unsupported entry. Any other failure is the system's error.
+  static func failure(_ code: Int32, _ path: String) -> any Error {
+    if code == ELOOP || code == ENOTDIR { return StoreError.unsupportedEntry(path) }
+    return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+  }
+}

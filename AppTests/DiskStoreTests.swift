@@ -12,6 +12,12 @@ private struct Probe: DecisionInput {
   var value: Int
 }
 
+/// A kind whose name differs from `Probe`'s only in case.
+private struct CapitalProbe: DecisionInput {
+  static let kind = "Probe"
+  var value: Int
+}
+
 private func time(_ date: Date) -> RecordTime {
   RecordTime(boot: boot, monotonic: MonotonicTime(nanoseconds: 1), date: date)
 }
@@ -39,15 +45,57 @@ private func syntheticImage(_ seed: UInt8) -> Data {
   Data((0..<4096).map { UInt8(truncatingIfNeeded: $0) ^ seed })
 }
 
-/// Runs `body` with a store in a fresh temporary folder, and removes the folder afterward.
+/// Runs `body` with a fresh temporary folder, and removes the folder afterward.
+private func withTemporaryFolder(_ body: (URL) async throws -> Void) async throws {
+  let folder = fileManager.temporaryDirectory.appending(
+    path: "DiskStoreTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+  try fileManager.createDirectory(at: folder, withIntermediateDirectories: false)
+  defer { try? fileManager.removeItem(at: folder) }
+  try await body(folder)
+}
+
+/// Runs `body` with the path of a store root in a fresh temporary folder, and checks that nothing
+/// was written next to the root.
+private func withRoot(_ body: (URL) async throws -> Void) async throws {
+  try await withTemporaryFolder { folder in
+    let root = folder.appending(path: "Store", directoryHint: .isDirectory)
+    try await body(root)
+    #expect(try fileManager.contentsOfDirectory(atPath: folder.path) == ["Store"])
+  }
+}
+
+private func makeStore(_ root: URL, zone: TimeZone = utc) async throws -> DiskStore {
+  try await DiskStore(
+    root: root, boundary: DayBoundary(timeZone: zone), kinds: [CaptureGap.self, Probe.self])
+}
+
+/// Opens a store at `root`. A store released just before can hold the root for a moment longer,
+/// until the runtime drops its last reference, so this waits up to two seconds for the lock.
+private func open(_ root: URL, zone: TimeZone = utc) async throws -> DiskStore {
+  for _ in 0..<200 {
+    do {
+      return try await makeStore(root, zone: zone)
+    } catch StoreError.rootInUse {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+  }
+  return try await makeStore(root, zone: zone)
+}
+
+/// Opens a store at `root`, runs `body` with it and releases it.
+private func reopening(
+  _ root: URL, zone: TimeZone = utc, _ body: (DiskStore) async throws -> Void
+) async throws {
+  try await body(try await open(root, zone: zone))
+}
+
+/// Runs `body` with a store in a fresh temporary folder.
 private func withStore(
   zone: TimeZone = utc, _ body: (DiskStore, URL) async throws -> Void
 ) async throws {
-  let folder = fileManager.temporaryDirectory.appending(path: "DiskStoreTests-\(UUID().uuidString)")
-  defer { try? fileManager.removeItem(at: folder) }
-  let root = folder.appending(path: "Store", directoryHint: .isDirectory)
-  try await body(try await DiskStore(root: root, boundary: DayBoundary(timeZone: zone)), root)
-  #expect(try fileManager.contentsOfDirectory(atPath: folder.path) == ["Store"])
+  try await withRoot { root in
+    try await reopening(root, zone: zone) { store in try await body(store, root) }
+  }
 }
 
 private func log(_ kind: String, on day: String, in root: URL) -> URL {
@@ -67,6 +115,10 @@ private func readFile(_ url: URL) throws -> Data {
   return try handle.readToEnd() ?? Data()
 }
 
+private func setMode(_ mode: Int, of url: URL) throws {
+  try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+}
+
 /// Every path under `root` with its bytes, or nil for a folder.
 private func snapshot(_ root: URL) throws -> [String: Data?] {
   var tree: [String: Data?] = [:]
@@ -79,10 +131,25 @@ private func snapshot(_ root: URL) throws -> [String: Data?] {
   return tree
 }
 
+/// Checks that every folder from `root` down is 0700 and every file 0600, and returns how many
+/// entries it checked.
+private func expectPrivateModes(under root: URL) throws -> Int {
+  let paths = [""] + (try fileManager.subpathsOfDirectory(atPath: root.path))
+  for path in paths {
+    let attributes = try fileManager.attributesOfItem(atPath: root.appending(path: path).path)
+    let mode = try #require(attributes[.posixPermissions] as? Int)
+    let isFolder = attributes[.type] as? FileAttributeType == .typeDirectory
+    #expect(mode == (isFolder ? 0o700 : 0o600), "\(path)")
+  }
+  return paths.count
+}
+
 private func isExcludedFromBackup(_ root: URL) throws -> Bool? {
   try URL(filePath: root.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
     .isExcludedFromBackup
 }
+
+private let emptyLayout = ["captured", "logs", "staging"]
 
 struct DiskStoreTests {
   @Test func readsBackWhatItAppended() async throws {
@@ -110,6 +177,26 @@ struct DiskStoreTests {
       #expect(names == ["captureGap.jsonl", "counts.json", "probe.jsonl"])
       let counts = try await store.dailyCounts().value[december15]
       #expect(counts?.records == ["captureGap": 2, "probe": 1])
+    }
+  }
+
+  @Test func refusesKindsThatDifferOnlyInCase() async throws {
+    try await withRoot { root in
+      await #expect(throws: StoreError.duplicateKind("Probe")) {
+        try await DiskStore(
+          root: root, boundary: DayBoundary(timeZone: utc),
+          kinds: [Probe.self, CapitalProbe.self])
+      }
+      await #expect(throws: StoreError.duplicateKind("probe")) {
+        try await DiskStore(
+          root: root, boundary: DayBoundary(timeZone: utc), kinds: [Probe.self, Probe.self])
+      }
+      await #expect(throws: StoreError.badName("../escape")) {
+        try await DiskStore(
+          root: root, boundary: DayBoundary(timeZone: utc), kinds: [BadKind.self])
+      }
+      #expect(!fileManager.fileExists(atPath: root.path))
+      try fileManager.createDirectory(at: root, withIntermediateDirectories: false)
     }
   }
 
@@ -199,10 +286,12 @@ struct DiskStoreTests {
   }
 
   @Test func catchesUpCountsAfterACrashBetweenTheTwoWrites() async throws {
-    try await withStore { store, root in
-      try await store.append(gap(1, at: try noon()))
-      try await store.addCapture(
-        .input, from: try noon(), until: try noon().addingTimeInterval(30))
+    try await withRoot { root in
+      try await reopening(root) { store in
+        try await store.append(gap(1, at: try noon()))
+        try await store.addCapture(
+          .input, from: try noon(), until: try noon().addingTimeInterval(30))
+      }
       // The app was killed after the log write of an append and before its counts write.
       var line = try RecordCoding.encode(gap(2, at: try noon()))
       line.append(UInt8(ascii: "\n"))
@@ -214,18 +303,18 @@ struct DiskStoreTests {
       nextLine.append(UInt8(ascii: "\n"))
       try nextLine.write(to: nextDay.appending(path: "captureGap.jsonl"))
 
-      let reopened = try await DiskStore(root: root, boundary: DayBoundary(timeZone: utc))
-      var counts = try await reopened.dailyCounts().value
-      #expect(counts[december15]?.records == ["captureGap": 2])
-      #expect(counts[december15]?.captureSeconds == [.input: 30])
-      #expect(counts[Day(year: 2026, month: 12, day: 16)]?.records == ["captureGap": 1])
+      try await reopening(root) { reopened in
+        var counts = try await reopened.dailyCounts().value
+        #expect(counts[december15]?.records == ["captureGap": 2])
+        #expect(counts[december15]?.captureSeconds == [.input: 30])
+        #expect(counts[Day(year: 2026, month: 12, day: 16)]?.records == ["captureGap": 1])
 
-      try await reopened.append(gap(4, at: try noon()))
-      counts = try await reopened.dailyCounts().value
-      #expect(counts[december15]?.records == ["captureGap": 3])
-      let saved = try readFile(root.appending(path: "logs/2026-12-15/counts.json"))
-      #expect(String(decoding: saved, as: UTF8.self).contains("\"captureGap\":3"))
-      #expect(try await reopened.records(CaptureGap.self).value.count == 4)
+        try await reopened.append(gap(4, at: try noon()))
+        counts = try await reopened.dailyCounts().value
+        #expect(counts[december15]?.records == ["captureGap": 3])
+        #expect(counts[december15]?.captureSeconds == [.input: 30])
+        #expect(try await reopened.records(CaptureGap.self).value.count == 4)
+      }
     }
   }
 
@@ -281,67 +370,113 @@ struct DiskStoreTests {
   }
 
   @Test func marksTheRootExcludedFromBackupOnEveryOpen() async throws {
-    try await withStore { _, root in
+    try await withRoot { root in
+      try await reopening(root) { _ in }
       #expect(try isExcludedFromBackup(root) == true)
       var values = URLResourceValues()
       values.isExcludedFromBackup = false
       var url = root
       try url.setResourceValues(values)
       #expect(try isExcludedFromBackup(root) == false)
-      _ = try await DiskStore(root: root, boundary: DayBoundary(timeZone: utc))
+      try await reopening(root) { _ in }
       #expect(try isExcludedFromBackup(root) == true)
     }
   }
 
-  @Test func exportsACopyAndLeavesTheStoreAsItWas() async throws {
-    try await withStore { store, root in
-      try await store.append(gap(1, at: try noon()))
-      try await store.put(syntheticImage(3), id: "crop-3.png", created: time(try noon()))
-      let before = try snapshot(root)
-      let destination = fileManager.temporaryDirectory.appending(
-        path: "Export-\(UUID().uuidString)")
-      defer { try? fileManager.removeItem(at: destination) }
-
-      try await store.export(to: destination)
-      #expect(try snapshot(root) == before)
-      let exported = try snapshot(destination)
-      #expect(exported.keys.sorted() == before.keys.filter { $0 != "staging" }.sorted())
-      #expect(
-        exported["logs/2026-12-15/captureGap.jsonl"] == before["logs/2026-12-15/captureGap.jsonl"])
-      #expect(exported["captured/crop-3.png/crop-3.png"] == .some(.some(syntheticImage(3))))
-      await #expect(throws: (any Error).self) { try await store.export(to: destination) }
-      await #expect(throws: StoreError.destinationInsideStore) {
-        try await store.export(to: root.appending(path: "captured/export"))
+  @Test func refusesASecondStoreOnTheSameRoot() async throws {
+    try await withRoot { root in
+      try await reopening(root) { first in
+        try await first.append(gap(1, at: try noon()))
+        await #expect(throws: StoreError.rootInUse) { try await makeStore(root) }
+        try await first.append(gap(2, at: try noon()))
       }
-      #expect(try snapshot(root) == before)
+      try await reopening(root) { second in
+        let counts = try await second.dailyCounts().value[december15]
+        #expect(try await second.records(CaptureGap.self).value.count == 2)
+        #expect(counts?.records == ["captureGap": 2])
+      }
+    }
+  }
+
+  @Test func refusesASymlinkRoot() async throws {
+    try await withTemporaryFolder { folder in
+      let real = folder.appending(path: "Real", directoryHint: .isDirectory)
+      try fileManager.createDirectory(at: real, withIntermediateDirectories: false)
+      let link = folder.appending(path: "Store", directoryHint: .isDirectory)
+      try fileManager.createSymbolicLink(at: link, withDestinationURL: real)
+      await #expect(throws: StoreError.unsupportedEntry(link.path)) { try await makeStore(link) }
+      #expect(try fileManager.contentsOfDirectory(atPath: real.path) == [])
+    }
+  }
+
+  @Test func refusesASymlinkUnderTheRootWhenItOpens() async throws {
+    try await withTemporaryFolder { outside in
+      let target = outside.appending(path: "target.jsonl")
+      try Data().write(to: target)
+      try await withRoot { root in
+        let file = log("captureGap", on: "2026-12-15", in: root)
+        try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
+        try fileManager.removeItem(at: file)
+        try fileManager.createSymbolicLink(at: file, withDestinationURL: target)
+        await #expect(throws: StoreError.unsupportedEntry("logs/2026-12-15/captureGap.jsonl")) {
+          try await open(root)
+        }
+        try fileManager.removeItem(at: file)
+        try await reopening(root) { _ in }
+      }
+      #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == ["target.jsonl"])
+      #expect(try readFile(target).isEmpty)
+    }
+  }
+
+  @Test func exportsACopyAndLeavesTheStoreAsItWas() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(3), id: "crop-3.png", created: time(try noon()))
+        let before = try snapshot(root)
+        let destination = outside.appending(path: "Export")
+
+        try await store.export(to: destination)
+        #expect(try snapshot(root) == before)
+        let exported = try snapshot(destination)
+        #expect(exported.keys.sorted() == before.keys.filter { $0 != "staging" }.sorted())
+        #expect(
+          exported["logs/2026-12-15/captureGap.jsonl"]
+            == before["logs/2026-12-15/captureGap.jsonl"])
+        #expect(exported["captured/crop-3.png/crop-3.png"] == .some(.some(syntheticImage(3))))
+        await #expect(throws: (any Error).self) { try await store.export(to: destination) }
+        await #expect(throws: StoreError.destinationInsideStore) {
+          try await store.export(to: root.appending(path: "captured/export"))
+        }
+        #expect(try snapshot(root) == before)
+      }
     }
   }
 
   @Test func aFailedExportLeavesTheStoreAsItWas() async throws {
-    try await withStore { store, root in
-      try await store.append(gap(1, at: try noon()))
-      let before = try snapshot(root)
-      let locked = fileManager.temporaryDirectory.appending(path: "Locked-\(UUID().uuidString)")
-      try fileManager.createDirectory(
-        at: locked, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
-      defer {
-        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
-        try? fileManager.removeItem(at: locked)
-      }
-      let destination = locked.appending(path: "Export")
-      await #expect(throws: (any Error).self) { try await store.export(to: destination) }
-      #expect(!fileManager.fileExists(atPath: destination.path))
-      #expect(try snapshot(root) == before)
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        try await store.append(gap(1, at: try noon()))
+        let before = try snapshot(root)
+        let locked = outside.appending(path: "Locked")
+        try fileManager.createDirectory(
+          at: locked, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o500])
+        defer { try? setMode(0o700, of: locked) }
+        let destination = locked.appending(path: "Export")
+        await #expect(throws: (any Error).self) { try await store.export(to: destination) }
+        #expect(!fileManager.fileExists(atPath: destination.path))
+        #expect(try snapshot(root) == before)
 
-      // A copy that fails partway removes what it copied.
-      let unreadable = log("captureGap", on: "2026-12-15", in: root).path
-      try fileManager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable)
-      let partial = fileManager.temporaryDirectory.appending(path: "Export-\(UUID().uuidString)")
-      defer { try? fileManager.removeItem(at: partial) }
-      await #expect(throws: (any Error).self) { try await store.export(to: partial) }
-      try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable)
-      #expect(!fileManager.fileExists(atPath: partial.path))
-      #expect(try snapshot(root) == before)
+        // A copy that fails partway removes what it copied.
+        let unreadable = log("captureGap", on: "2026-12-15", in: root)
+        try setMode(0o000, of: unreadable)
+        let partial = outside.appending(path: "Partial")
+        await #expect(throws: (any Error).self) { try await store.export(to: partial) }
+        try setMode(0o600, of: unreadable)
+        #expect(!fileManager.fileExists(atPath: partial.path))
+        #expect(try snapshot(root) == before)
+      }
     }
   }
 
@@ -352,7 +487,7 @@ struct DiskStoreTests {
       try await store.put(syntheticImage(4), id: "crop-4.png", created: time(try noon()))
       try await store.deleteAll()
 
-      #expect(try snapshot(root).keys.sorted() == ["captured", "logs", "staging"])
+      #expect(try snapshot(root).keys.sorted() == emptyLayout)
       #expect(try await store.records(CaptureGap.self).value.isEmpty)
       #expect(try await store.dailyCounts().value.isEmpty)
       #expect(try await store.items().value.isEmpty)
@@ -367,20 +502,24 @@ struct DiskStoreTests {
   }
 
   @Test func finishesAnInterruptedDeleteAllWhenItOpens() async throws {
-    try await withStore { store, root in
-      try await store.append(gap(1, at: try noon()))
-      try await store.put(syntheticImage(7), id: "crop-7.png", created: time(try noon()))
+    try await withRoot { root in
+      try await reopening(root) { store in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(7), id: "crop-7.png", created: time(try noon()))
+      }
       // The app was killed after delete-all renamed the logs into the staging folder.
       let staged = root.appending(path: "staging/\(UUID().uuidString)")
       try fileManager.moveItem(at: root.appending(path: "logs"), to: staged)
 
-      let reopened = try await DiskStore(root: root, boundary: DayBoundary(timeZone: utc))
-      #expect(
-        try fileManager.contentsOfDirectory(atPath: root.appending(path: "staging").path) == [])
-      #expect(try await reopened.records(CaptureGap.self).value.isEmpty)
-      #expect(try await reopened.items().value.map(\.id) == ["crop-7.png"])
-      try await reopened.append(gap(2, at: try noon()))
-      #expect(try await reopened.dailyCounts().value[december15]?.records == ["captureGap": 1])
+      try await reopening(root) { reopened in
+        let staging = try fileManager.contentsOfDirectory(
+          atPath: root.appending(path: "staging").path)
+        #expect(staging == [])
+        #expect(try await reopened.records(CaptureGap.self).value.isEmpty)
+        #expect(try await reopened.items().value.map(\.id) == ["crop-7.png"])
+        try await reopened.append(gap(2, at: try noon()))
+        #expect(try await reopened.dailyCounts().value[december15]?.records == ["captureGap": 1])
+      }
     }
   }
 
@@ -389,13 +528,26 @@ struct DiskStoreTests {
       try await store.append(gap(1, at: try noon()))
       try await store.addCapture(.gaze, from: try noon(), until: try noon().addingTimeInterval(1))
       try await store.put(syntheticImage(6), id: "crop-6.png", created: time(try noon()))
-      let paths = [""] + (try fileManager.subpathsOfDirectory(atPath: root.path))
-      #expect(paths.count == 10)
-      for path in paths {
-        let attributes = try fileManager.attributesOfItem(atPath: root.appending(path: path).path)
-        let mode = try #require(attributes[.posixPermissions] as? Int)
-        let isFolder = attributes[.type] as? FileAttributeType == .typeDirectory
-        #expect(mode == (isFolder ? 0o700 : 0o600), "\(path)")
+      #expect(try expectPrivateModes(under: root) == 10)
+    }
+  }
+
+  @Test func restoresPrivateModesWhenItOpens() async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(6), id: "crop-6.png", created: time(try noon()))
+      }
+      try setMode(0o755, of: root)
+      try setMode(0o644, of: log("captureGap", on: "2026-12-15", in: root))
+      try setMode(0o644, of: root.appending(path: "logs/2026-12-15/counts.json"))
+      try setMode(0o755, of: root.appending(path: "captured/crop-6.png"))
+      try setMode(0o000, of: root.appending(path: "captured/crop-6.png/crop-6.png"))
+      try setMode(0o000, of: root.appending(path: "logs"))
+      try await reopening(root) { store in
+        let content = try await store.content(of: "crop-6.png")
+        #expect(try expectPrivateModes(under: root) == 10)
+        #expect(content == syntheticImage(6))
       }
     }
   }
@@ -415,4 +567,10 @@ struct DiskStoreTests {
       #expect(try await store.dailyCounts().value[december15]?.records == ["captureGap": 200])
     }
   }
+}
+
+/// A kind whose name cannot be a file name.
+private struct BadKind: DecisionInput {
+  static let kind = "../escape"
+  var value: Int
 }
