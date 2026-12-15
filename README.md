@@ -44,7 +44,7 @@ macOS records the app's designated requirement with each grant, and a grant surv
 
 - `scripts/verify.sh` runs once and expects all four permissions to be granted and working. Add `--no-camera` on a Mac without a camera.
 - `scripts/verify.sh --scenario` walks through the hardware steps of the section 0 pass check and says what to change in System Settings before each one.
-- `scripts/verify.sh --fixture` runs every step with fake capabilities. It asks macOS for nothing and uses neither the camera nor screen capture. CI runs it.
+- `scripts/verify.sh --fixture` runs every step with fake capabilities. It then checks that a broken run fails, that a run without evidence cannot be judged, and that replayed evidence and paths outside `.local/verify/` are refused. It asks macOS for nothing and uses neither the camera nor screen capture. CI runs it.
 
 Sign with a fixed identity before a real run, or macOS forgets the grants at every rebuild.
 

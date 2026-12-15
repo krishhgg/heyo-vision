@@ -3,9 +3,11 @@ import Core
 
 /// The verify launch mode, started through `open`. It reads each permission in this fresh
 /// process, tests each granted capability unless this is the screen lock step, and writes the
-/// evidence file. A capability that is not granted is not used, because using it could make
-/// macOS ask.
-@MainActor func verify(writingTo path: String, fixture: Fixture?, screenLock: Bool) async -> Int32 {
+/// evidence file with the run identifier. A capability that is not granted is not used, because
+/// using it could make macOS ask. `path` is resolved and lies beneath `.local/verify/`.
+@MainActor func verify(
+  writingTo path: String, run: String, fixture: Fixture?, screenLock: Bool
+) async -> Int32 {
   let capabilities = fixture.map(FixtureCapability.all) ?? systemCapabilities()
   let screenIsLocked: () -> Bool?
   if fixture == nil {
@@ -20,6 +22,7 @@ import Core
   }
   // The script watches the app's sockets from outside. The pause lets it find the process first.
   try? await Task.sleep(for: .seconds(1))
+  if fixture == .silent { return 0 }
   var permissions: [Permission: PermissionState] = [:]
   var results: [Permission: CapabilityResult] = [:]
   for capability in capabilities {
@@ -29,7 +32,7 @@ import Core
     results[capability.permission] = tested ? await capability.test() : .notTested
   }
   var evidence = Evidence(
-    os: .current, app: .current, permissions: permissions, capabilities: results)
+    run: run, os: .current, app: .current, permissions: permissions, capabilities: results)
   if screenLock { evidence.screenLock = await checkScreenLock(screenIsLocked) }
   do {
     try Evidence.encoder.encode(evidence).write(to: URL(fileURLWithPath: path), options: .atomic)
@@ -51,23 +54,34 @@ import Core
 }
 
 /// The evaluate launch mode. The script runs the executable directly, and this mode uses no
-/// capability. It adds what the script observed to the evidence and prints the verdict.
+/// capability. It first checks that the evidence comes from the run the script started, from this
+/// executable on this system, and has not been judged. Only then does it add what the script
+/// observed to the evidence and print the verdict. Both files must lie beneath `.local/verify/`.
 func evaluate(_ options: EvaluateOptions) -> Int32 {
   func fail(_ message: String) -> Int32 {
     FileHandle.standardError.write(Data("\(message)\n".utf8))
     return 2
   }
-  guard let data = FileManager.default.contents(atPath: options.evidence),
+  guard let path = localPath(options.evidence, in: .verify),
+    let hostsPath = localPath(options.hosts, in: .verify)
+  else { return fail("evidence and hosts must lie beneath .local/verify/ in a checkout") }
+  guard let data = FileManager.default.contents(atPath: path),
     var evidence = try? JSONDecoder().decode(Evidence.self, from: data)
-  else { return fail("cannot read evidence at \(options.evidence)") }
-  guard let hosts = FileManager.default.contents(atPath: options.hosts) else {
-    return fail("cannot read hosts at \(options.hosts)")
+  else { return fail("cannot read evidence at \(path)") }
+  guard let hosts = FileManager.default.contents(atPath: hostsPath) else {
+    return fail("cannot read hosts at \(hostsPath)")
+  }
+  let stale = evidence.staleFindings(run: options.run, os: .current, app: .current)
+  guard stale.isEmpty else {
+    print("\(options.step.rawValue): \(Verdict.fail.rawValue)")
+    for finding in stale { print("  finding: \(finding)") }
+    return Verdict.fail.exitCode
   }
   evidence.addObserved(
     hosts: String(decoding: hosts, as: UTF8.self), commit: options.commit,
     cdhash: options.cdhash, signature: options.signature)
   do {
-    let url = URL(fileURLWithPath: options.evidence)
+    let url = URL(fileURLWithPath: path)
     try Evidence.encoder.encode(evidence).write(to: url, options: .atomic)
   } catch {
     return fail("cannot write evidence: \(error)")
@@ -145,5 +159,5 @@ struct FixtureCapability: Capability {
 }
 
 private struct FixtureSession: CapabilitySession {
-  func stop() {}
+  func stop() async -> SessionStop { .stopped }
 }

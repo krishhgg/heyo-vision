@@ -4,6 +4,9 @@ import Testing
 @testable import Core
 
 struct VerificationTests {
+  let os = Evidence.System(version: "26.2.0", build: "25C56")
+  let app = Evidence.Build(version: "0.1.0", build: "1")
+
   /// Evidence as the app writes it for a fixture, with the hosts the script adds.
   func evidence(_ fixture: Fixture, hosts: String? = "") -> Evidence {
     let lockStep = fixture == .step(.screenLock)
@@ -16,8 +19,8 @@ struct VerificationTests {
         !tested ? .notTested : fixture.delivers(permission) ? .works : .failed(.timedOut)
     }
     var evidence = Evidence(
-      os: .init(version: "26.2.0", build: "25C56"), app: .init(version: "0.1.0", build: "1"),
-      permissions: states, capabilities: results, screenLock: lockStep ? .works : nil)
+      run: "run-1", os: os, app: app, permissions: states, capabilities: results,
+      screenLock: lockStep ? .works : nil)
     if let hosts {
       evidence.addObserved(hosts: hosts, commit: "abc", cdhash: "123", signature: "adhoc")
     }
@@ -44,7 +47,9 @@ struct VerificationTests {
     let json = try Evidence.encoder.encode(evidence(.step(.screenLock)))
     let object = try #require(try JSONSerialization.jsonObject(with: json) as? [String: Any])
     #expect(
-      Set(object.keys) == ["os", "app", "permissions", "capabilities", "screenLock", "hosts"])
+      Set(object.keys) == [
+        "run", "os", "app", "permissions", "capabilities", "screenLock", "hosts",
+      ])
     let app = try #require(object["app"] as? [String: Any])
     #expect(Set(app.keys) == ["version", "build", "commit", "cdhash", "signature"])
     #expect(try JSONDecoder().decode(Evidence.self, from: json) == evidence(.step(.screenLock)))
@@ -94,6 +99,89 @@ struct VerificationTests {
     #expect(Verdict(run.findings(for: .screenLock)) == .inconclusive)
   }
 
+  /// The reviewer put an earlier record with OS build `OLD` and app build `9999` in place of the
+  /// partial grant's evidence, and replayed a lock record that had passed.
+  @Test func evidenceFromAnotherRunOrBuildIsStale() {
+    let fresh = evidence(.step(.partial), hosts: nil)
+    #expect(fresh.staleFindings(run: "run-1", os: os, app: app).isEmpty)
+    var old = fresh
+    old.os.build = "OLD"
+    old.app.build = "9999"
+    #expect(
+      old.staleFindings(run: "run-1", os: os, app: app) == [
+        .otherSystem(.init(version: "26.2.0", build: "OLD")),
+        .otherBuild(.init(version: "0.1.0", build: "9999")),
+      ])
+    #expect(fresh.staleFindings(run: "run-2", os: os, app: app) == [.otherRun])
+    let passedLock = evidence(.step(.screenLock))
+    #expect(passedLock.findings(for: .screenLock).isEmpty)
+    #expect(
+      passedLock.staleFindings(run: "run-2", os: os, app: app) == [.otherRun, .judgedBefore])
+    #expect(passedLock.staleFindings(run: "run-1", os: os, app: app) == [.judgedBefore])
+    #expect(Verdict([.judgedBefore]) == .fail)
+  }
+
+  @Test func evidenceWithoutARunIsStale() throws {
+    var json = try #require(
+      try JSONSerialization.jsonObject(
+        with: Evidence.encoder.encode(evidence(.step(.granted), hosts: nil))) as? [String: Any])
+    json["run"] = nil
+    let old = try JSONDecoder().decode(
+      Evidence.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(old.staleFindings(run: "run-1", os: os, app: app) == [.otherRun])
+  }
+
+  @Test(arguments: ["", "has space", "line\nbreak", String(repeating: "a", count: 65)])
+  func aRunIdentifierIsAShortWord(run: String) {
+    #expect(!Evidence.isRunIdentifier(run))
+  }
+
+  /// The reviewer put `127.0.0.1:12345` in the evidence and gave an empty hosts file.
+  @Test func observedHostsNeverDropARecordedContact() {
+    var run = evidence(.step(.granted), hosts: nil)
+    run.hosts = ["127.0.0.1:12345"]
+    run.addObserved(hosts: "", commit: "abc", cdhash: "123", signature: "adhoc")
+    #expect(run.hosts == ["127.0.0.1:12345"])
+    #expect(run.findings(for: .granted) == [.host("127.0.0.1:12345")])
+    run.addObserved(hosts: "10.0.0.1:80\n", commit: "abc", cdhash: "123", signature: "adhoc")
+    #expect(run.hosts == ["10.0.0.1:80", "127.0.0.1:12345"])
+  }
+
+  /// With `--no-camera` the reviewer passed a denied camera that worked and a granted one that
+  /// failed.
+  @Test func noCameraStillNeedsAResultThatFitsTheState() {
+    var run = evidence(.step(.granted))
+    run.permissions[.camera] = .denied
+    run.capabilities[.camera] = .works
+    #expect(run.findings(for: .granted, noCamera: true) == [.result(.camera, .works)])
+    run.permissions[.camera] = .granted
+    run.capabilities[.camera] = .failed(.timedOut)
+    #expect(
+      run.findings(for: .granted, noCamera: true) == [.result(.camera, .failed(.timedOut))])
+    run.capabilities[.camera] = .notTested
+    #expect(run.findings(for: .partial, noCamera: true).contains(.result(.camera, .notTested)))
+    run.capabilities[.camera] = nil
+    run.permissions[.camera] = nil
+    #expect(run.findings(for: .granted, noCamera: true) == [.state(.camera, nil)])
+    run.permissions[.camera] = .notAsked
+    run.capabilities[.camera] = .notTested
+    #expect(run.findings(for: .granted, noCamera: true).isEmpty)
+  }
+
+  /// The reviewer passed the lock step with empty permission and capability dictionaries.
+  @Test func theLockStepNeedsEveryStateAndNoTest() {
+    var run = evidence(.step(.screenLock))
+    run.permissions = [:]
+    run.capabilities = [:]
+    #expect(run.findings(for: .screenLock) == Permission.allCases.map { .state($0, nil) })
+    run = evidence(.step(.screenLock))
+    run.capabilities = [:]
+    #expect(run.findings(for: .screenLock) == Permission.allCases.map { .result($0, nil) })
+    run = evidence(.step(.screenLock))
+    run.capabilities[.accessibility] = .works
+    #expect(run.findings(for: .screenLock) == [.result(.accessibility, .works)])
+  }
+
   @Test func verdictsMapToExitCodes() {
     #expect(Verdict([]).exitCode == 0)
     #expect(Verdict([.host("x")]).exitCode == 1)
@@ -128,20 +216,27 @@ struct LaunchModeTests {
 
   @Test func verifyTakesItsOptions() {
     #expect(
-      LaunchMode(arguments: ["--verify", "/e.json"])
-        == .verify(evidence: "/e.json", fixture: nil, screenLock: false))
+      LaunchMode(arguments: ["--verify", "/e.json", "--run", "r"])
+        == .verify(evidence: "/e.json", run: "r", fixture: nil, screenLock: false))
     #expect(
-      LaunchMode(arguments: ["--verify", "/e.json", "--screen-lock", "--fixture", "partial"])
-        == .verify(evidence: "/e.json", fixture: .step(.partial), screenLock: true))
+      LaunchMode(arguments: [
+        "--verify", "/e.json", "--screen-lock", "--fixture", "partial", "--run", "r",
+      ]) == .verify(evidence: "/e.json", run: "r", fixture: .step(.partial), screenLock: true))
     #expect(
-      LaunchMode(arguments: ["--verify", "/e.json", "--fixture", "broken"])
-        == .verify(evidence: "/e.json", fixture: .broken, screenLock: false))
+      LaunchMode(arguments: ["--verify", "/e.json", "--run", "r", "--fixture", "broken"])
+        == .verify(evidence: "/e.json", run: "r", fixture: .broken, screenLock: false))
+    #expect(
+      LaunchMode(arguments: ["--verify", "/e.json", "--run", "r", "--fixture", "silent"])
+        == .verify(evidence: "/e.json", run: "r", fixture: .silent, screenLock: false))
   }
 
   @Test(arguments: [
-    ["--verify"], ["--verify", "/e.json", "--fixture", "nope"], ["--verify", "/e.json", "--x"],
-    ["--verify", "/e.json", "--screen-lock", "--screen-lock"], ["--evaluate", "/e.json"],
-    ["--evaluate", "/e.json", "--hosts", "/h", "--step", "nope"],
+    ["--verify"], ["--verify", "/e.json"], ["--verify", "/e.json", "--run", "a b"],
+    ["--verify", "/e.json", "--run", "r", "--fixture", "nope"],
+    ["--verify", "/e.json", "--run", "r", "--x"],
+    ["--verify", "/e.json", "--run", "r", "--screen-lock", "--screen-lock"],
+    ["--evaluate", "/e.json"], ["--evaluate", "/e.json", "--hosts", "/h", "--step", "granted"],
+    ["--evaluate", "/e.json", "--hosts", "/h", "--run", "r", "--step", "nope"],
   ])
   func badArgumentsForAModeAreRefused(arguments: [String]) {
     #expect(LaunchMode(arguments: arguments) == nil)
@@ -149,11 +244,34 @@ struct LaunchModeTests {
 
   @Test func evaluateTakesItsOptions() {
     let mode = LaunchMode(arguments: [
-      "--evaluate", "/e.json", "--hosts", "/h", "--step", "denial", "--no-camera", "--cdhash", "12",
+      "--evaluate", "/e.json", "--hosts", "/h", "--run", "r", "--step", "denial", "--no-camera",
+      "--cdhash", "12",
     ])
     let options = EvaluateOptions(
-      evidence: "/e.json", hosts: "/h", step: .denial, noCamera: true, commit: nil, cdhash: "12",
-      signature: nil)
+      evidence: "/e.json", hosts: "/h", run: "r", step: .denial, noCamera: true, commit: nil,
+      cdhash: "12", signature: nil)
     #expect(mode == .evaluate(options))
+  }
+}
+
+struct LocalFolderTests {
+  /// The reviewer's fixture run wrote evidence under the system temporary folder, and both modes
+  /// took any path.
+  @Test(arguments: [
+    "/tmp/heyo review/evidence.json", "/r/.local/verify", "/r/.local/probe/e.json",
+    "/r/.local/verify/../e.json", "/r/.local/verify/./e.json", "/r/.local/verify//e.json",
+    "r/.local/verify/e.json", "/r/local/verify/e.json", "",
+  ])
+  func aPathOutsideTheFolderHasNoCheckout(path: String) {
+    #expect(LocalFolder.verify.checkout(holding: path) == nil)
+  }
+
+  @Test func aPathBeneathTheFolderNamesItsCheckout() {
+    #expect(LocalFolder.verify.checkout(holding: "/r/a/.local/verify/e.json") == "/r/a")
+    #expect(LocalFolder.verify.checkout(holding: "/r/.local/verify/w/x/e.json") == "/r")
+    #expect(LocalFolder.verify.checkout(holding: "/.local/verify/e.json") == "/")
+    #expect(
+      LocalFolder.verify.checkout(holding: "/r/.local/verify/s/.local/verify/e.json")
+        == "/r/.local/verify/s")
   }
 }

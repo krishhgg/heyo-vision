@@ -33,7 +33,7 @@ The `verify` mode reads the four states in a fresh app process, runs the test of
 1. Settings and calibration.
 2. Numeric logs: gaze error, signals, firings, episodes, help-wanted labels (hotkey timestamps and switches to listed assistant apps), comparison runs (arm IDs, rankings, token counts, latency and cost), live offer outcomes, capture gaps, marks and daily counts. These hold numbers, timestamps, bundle IDs, and signal, detector, rule, arm and provider identifiers, and may include click positions and gaze estimates.
 3. Captured contexts and answers: full screenshots, crops, typed questions and model answers. Crops are also saved for queued signals and shadow episodes, without a question being asked, so they can be reviewed. All of these live under the app's Application Support folder, are excluded from Time Machine, are deleted after 14 days, and can be exported or deleted at once from the menu.
-4. Verification evidence: OS and build identifiers, permission states, capability results and contacted hostnames. The screen lock check's result counts as a capability result. Hosts are numeric addresses with a port, as `lsof` reports them. `scripts/verify.sh` keeps the evidence under `.local/verify/`, which git ignores.
+4. Verification evidence: a random run identifier, OS and build identifiers, permission states, capability results and contacted hostnames. The screen lock check's result counts as a capability result. Hosts are numeric addresses with a port, as `lsof` reports them. `scripts/verify.sh` keeps the evidence under `.local/verify/`, which git ignores, and the app's verify modes refuse to write or read evidence anywhere else.
 
 ## When the app calls a model
 

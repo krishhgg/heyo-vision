@@ -1,7 +1,8 @@
 import Foundation
 
-/// What one `verify` run found. The fields are a closed list in `docs/privacy.md`: OS and build
-/// identifiers, permission states, capability results and contacted hosts. Nothing else goes in.
+/// What one `verify` run found. The fields are a closed list in `docs/privacy.md`: the run
+/// identifier, OS and build identifiers, permission states, capability results and contacted
+/// hosts. Nothing else goes in.
 public struct Evidence: Codable, Equatable, Sendable {
   public struct System: Codable, Equatable, Sendable {
     /// Such as `26.2.0`.
@@ -31,6 +32,9 @@ public struct Evidence: Codable, Equatable, Sendable {
     }
   }
 
+  /// The identifier the script made for this run and passed to the app. Evidence written before
+  /// the identifier existed has none.
+  public var run: String?
   public var os: System
   public var app: Build
   public var permissions: [Permission: PermissionState]
@@ -42,9 +46,10 @@ public struct Evidence: Codable, Equatable, Sendable {
   public var hosts: [String]?
 
   public init(
-    os: System, app: Build, permissions: [Permission: PermissionState],
+    run: String, os: System, app: Build, permissions: [Permission: PermissionState],
     capabilities: [Permission: CapabilityResult], screenLock: CapabilityResult? = nil
   ) {
+    self.run = run
     self.os = os
     self.app = app
     self.permissions = permissions
@@ -58,34 +63,68 @@ public struct Evidence: Codable, Equatable, Sendable {
     return encoder
   }()
 
-  /// Adds what the script saw from outside the app. `hosts` holds one address per line.
+  /// Whether `run` can be a run identifier, which is 1 to 64 ASCII letters, digits and hyphens,
+  /// as `uuidgen` prints.
+  public static func isRunIdentifier(_ run: String) -> Bool {
+    (1...64).contains(run.count)
+      && run.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+  }
+
+  /// Why this evidence cannot be judged as the run `run` that the script just started, of the app
+  /// `app` on the system `os`. It may name another run or build, or the script may have added its
+  /// observations already. Empty when it can be judged. The evaluation checks this first.
+  public func staleFindings(run: String, os: System, app: Build) -> [Finding] {
+    var found: [Finding] = []
+    if self.run != run { found.append(.otherRun) }
+    if self.os != os { found.append(.otherSystem(self.os)) }
+    if self.app.version != app.version || self.app.build != app.build {
+      found.append(.otherBuild(self.app))
+    }
+    if hosts != nil || self.app.commit != nil || self.app.cdhash != nil
+      || self.app.signature != nil
+    {
+      found.append(.judgedBefore)
+    }
+    return found
+  }
+
+  /// Adds what the script saw from outside the app. `hosts` holds one address per line. A host
+  /// already in the evidence stays, so the list only grows.
   public mutating func addObserved(
     hosts text: String, commit: String?, cdhash: String?, signature: String?
   ) {
-    hosts = Set(text.split(whereSeparator: \.isNewline).map(String.init)).sorted()
+    let seen = text.split(whereSeparator: \.isNewline).map(String.init)
+    hosts = Set((hosts ?? []) + seen).sorted()
     app.commit = commit
     app.cdhash = cdhash
     app.signature = signature
   }
 
-  /// Everything that keeps the run from passing `step`. A Mac without a camera skips the camera.
+  /// Everything that keeps the run from passing `step`. Every permission needs a state and a
+  /// result that fits it, whatever the step. A granted permission was tested, except in the screen
+  /// lock step, and any other was not. Only then does the step's expectation apply. A Mac without
+  /// a camera exempts the camera from the expectation and lets its device be missing.
   public func findings(for step: VerifyStep, noCamera: Bool = false) -> [Finding] {
     var found: [Finding] = []
     for permission in Permission.allCases {
-      let expected =
-        noCamera && permission == .camera ? .skipped : step.expectation(for: permission)
-      let state = permissions[permission]
+      guard let state = permissions[permission], state != .unknown else {
+        found.append(.state(permission, permissions[permission]))
+        continue
+      }
+      let exempt = noCamera && permission == .camera
       let result = capabilities[permission]
-      switch (expected, state) {
-      case (.skipped, _): continue
-      case (.granted, .granted):
-        if result == .unavailable {
-          found.append(.unavailable(permission))
-        } else if result != .works {
-          found.append(.result(permission, result))
+      if state == .granted && step != .screenLock {
+        switch result?.outcome {
+        case .works: break
+        case .unavailable: if !exempt { found.append(.unavailable(permission)) }
+        default: found.append(.result(permission, result))
         }
-      case (.notGranted, .denied), (.notGranted, .notAsked):
-        if result != .notTested { found.append(.result(permission, result)) }
+      } else if result != .notTested {
+        found.append(.result(permission, result))
+      }
+      switch (exempt ? .skipped : step.expectation(for: permission), state) {
+      case (.granted, .granted), (.notGranted, .denied), (.notGranted, .notAsked), (.skipped, _):
+        break
       default: found.append(.state(permission, state))
       }
     }
@@ -148,6 +187,14 @@ public enum Finding: Equatable, Sendable, CustomStringConvertible {
   case host(String)
   /// The script added no host list, so contacts are unknown.
   case hostsNotObserved
+  /// The evidence names another run than the one the script started.
+  case otherRun
+  /// The evidence names another macOS version or build than the one that judges it.
+  case otherSystem(Evidence.System)
+  /// The evidence names another app version or build than the executable that judges it.
+  case otherBuild(Evidence.Build)
+  /// The script has already added its observations to the evidence.
+  case judgedBefore
 
   /// Inconclusive findings cannot show a pass or a fail, and never count as a pass.
   public var isInconclusive: Bool {
@@ -168,6 +215,10 @@ public enum Finding: Equatable, Sendable, CustomStringConvertible {
     case .noSession: "screen lock check found no session to read"
     case .host(let host): "the app contacted \(host)"
     case .hostsNotObserved: "the evidence has no observed hosts"
+    case .otherRun: "the evidence is from another run"
+    case .otherSystem(let os): "the evidence is from macOS \(os.version) (\(os.build))"
+    case .otherBuild(let app): "the evidence is from app \(app.version) (\(app.build))"
+    case .judgedBefore: "the evidence was judged before"
     }
   }
 }
@@ -221,10 +272,14 @@ public enum Fixture: Equatable, Sendable {
   /// Every permission reads as granted, and the screen capture test never gets a frame, so the
   /// run must fail.
   case broken
+  /// The app writes no evidence, so the script cannot judge the run.
+  case silent
 
   public init?(_ name: String) {
     if name == "broken" {
       self = .broken
+    } else if name == "silent" {
+      self = .silent
     } else if let step = VerifyStep(rawValue: name) {
       self = .step(step)
     } else {

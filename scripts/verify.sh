@@ -10,7 +10,7 @@
 # watches the app's network contact and what that can miss.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd -P "$(dirname "$0")/.." && pwd)
 NAME=$(sed -n 's/^APP_DISPLAY_NAME *= *//p' "$ROOT/Config/Product.xcconfig")
 APP="$ROOT/build/Build/Products/Debug/$NAME.app"
 MODE=single
@@ -34,6 +34,13 @@ APP=$(cd "$APP" && pwd)
 EXEC="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$PLIST")"
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$PLIST")
 command -v lsof >/dev/null || { echo "verify needs lsof to watch the app's sockets" >&2; exit 2; }
+command -v uuidgen >/dev/null || { echo "verify needs uuidgen to name each run" >&2; exit 2; }
+
+# Every file the script and the app write goes beneath .local/verify/, which git ignores. The
+# folder must not lead elsewhere through a symlink, and the app refuses any path outside it.
+VERIFY=$ROOT/.local/verify
+mkdir -p "$VERIFY" || { echo "cannot make $VERIFY" >&2; exit 2; }
+[ "$(cd -P "$VERIFY" && pwd)" = "$VERIFY" ] || { echo "$VERIFY leads elsewhere" >&2; exit 2; }
 
 # One run at a time, because the Mac has one camera and the app one bundle identifier. The kernel
 # drops the lock when this shell exits, however it exits.
@@ -42,8 +49,9 @@ if ! lockf -s -t 0 9; then
   echo "waiting for another verify run to finish" >&2
   lockf -s -t 300 9 || { echo "another verify run still holds the lock" >&2; exit 2; }
 fi
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+WORK=
+APP_PID=
+LAUNCH=
 
 # Build identifiers, read from outside the app.
 SIGNING=$(codesign -dvvv "$APP" 2>&1) || { echo "cannot read the app's signature" >&2; exit 2; }
@@ -69,13 +77,47 @@ find_pid() {
   return 2
 }
 
+# Stops the app that run_step started, if it still runs, and waits until it is gone. LAUNCH holds
+# the app's command line from just before `open`, so an app whose pid is not known yet is found
+# by it. The run identifier in the line makes it unique to this run.
+stop_app() {
+  if [ -z "$APP_PID" ] && [ -n "$LAUNCH" ]; then
+    APP_PID=$(find_pid "$LAUNCH" 2>/dev/null) || true
+  fi
+  LAUNCH=
+  [ -n "$APP_PID" ] || return 0
+  local signal
+  for signal in TERM KILL; do
+    kill -"$signal" "$APP_PID" 2>/dev/null || true
+    for _ in $(seq 50); do
+      kill -0 "$APP_PID" 2>/dev/null || { APP_PID=; return 0; }
+      sleep 0.1
+    done
+  done
+  echo "cannot stop the app with pid $APP_PID" >&2
+  return 2
+}
+
+# On any exit, and on INT and TERM, the app goes first, then the work folder. The lock goes last,
+# when the shell exits.
+cleanup() {
+  local status=$?
+  stop_app || status=2
+  if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+WORK=$(mktemp -d "$VERIFY/work-XXXXXX") || { echo "cannot make a folder in $VERIFY" >&2; exit 2; }
+
 # Lists the internet sockets of process $1 every 0.1 s until it exits, and appends to file $2 the
 # address of each: the remote end of a connected socket, or the local end of one without a peer,
 # which can still send. Fails if the process is gone or file $3, the evidence, exists at the first
 # look.
 watch_sockets() {
   local start=$SECONDS looks=0
-  : >"$2"
+  : >"$2" || return 2
   [[ $1 =~ ^[0-9]+$ ]] || { echo "no pid to watch" >&2; return 2; }
   while kill -0 "$1" 2>/dev/null; do
     if [ "$looks" -eq 0 ] && [ -e "$3" ]; then
@@ -97,29 +139,55 @@ watch_sockets() {
 }
 
 # Starts a fresh app process for step $1 through `open`, watches it, and evaluates its evidence.
-# $2 names a fixture, or is empty for the real capabilities.
+# $2 names a fixture, or is empty for the real capabilities. Each run gets a new identifier, which
+# the evidence must name. A fixture run keeps the evidence as the app wrote it in written.json.
 run_step() {
-  local step=$1 fixture=$2 dir pid
+  local step=$1 fixture=$2 dir run status=0
   local args=()
   if [ -n "$fixture" ]; then
     dir=$WORK/$fixture
-    mkdir "$dir"
+    mkdir "$dir" || { echo "cannot make $dir" >&2; return 2; }
   else
-    mkdir -p "$ROOT/.local/verify"
-    dir=$(mktemp -d "$ROOT/.local/verify/$(date +%Y%m%d-%H%M%S)-$step-XXXX")
+    dir=$(mktemp -d "$VERIFY/$(date +%Y%m%d-%H%M%S)-$step-XXXX") ||
+      { echo "cannot make a folder in $VERIFY" >&2; return 2; }
   fi
-  args=(--verify "$dir/evidence.json")
+  run=$(uuidgen) || { echo "cannot make a run identifier" >&2; return 2; }
+  echo "$run" >"$dir/run" || return 2
+  args=(--verify "$dir/evidence.json" --run "$run")
   if [ -n "$fixture" ]; then args+=(--fixture "$fixture"); fi
   if [ "$step" = screenLock ]; then args+=(--screen-lock); fi
-  open -n -g "$APP" --args "${args[@]}" || { echo "open failed" >&2; return 2; }
-  pid=$(find_pid "$EXEC ${args[*]}") || return 2
-  watch_sockets "$pid" "$dir/hosts.txt" "$dir/evidence.json" || return $?
-  [ -s "$dir/evidence.json" ] || { echo "$step: the app wrote no evidence" >&2; return 1; }
-  "$EXEC" --evaluate "$dir/evidence.json" --hosts "$dir/hosts.txt" --step "$step" $NO_CAMERA \
-    --commit "$COMMIT" --cdhash "${CDHASH:-unknown}" --signature "${TEAM:-unknown}"
-  local status=$?
+  LAUNCH="$EXEC ${args[*]}"
+  open -n -g "$APP" --args "${args[@]}" || { LAUNCH=; echo "open failed" >&2; return 2; }
+  APP_PID=$(find_pid "$LAUNCH") || { stop_app; return 2; }
+  watch_sockets "$APP_PID" "$dir/hosts.txt" "$dir/evidence.json" || status=$?
+  stop_app || status=2
+  [ "$status" -eq 0 ] || return "$status"
+  [ -s "$dir/evidence.json" ] || { echo "$step: the app wrote no evidence" >&2; return 2; }
+  if [ -n "$fixture" ]; then cp "$dir/evidence.json" "$dir/written.json" || return 2; fi
+  "$EXEC" --evaluate "$dir/evidence.json" --hosts "$dir/hosts.txt" --run "$run" --step "$step" \
+    $NO_CAMERA --commit "$COMMIT" --cdhash "${CDHASH:-unknown}" --signature "${TEAM:-unknown}" ||
+    status=$?
   if [ -z "$fixture" ]; then echo "  evidence: $dir/evidence.json"; fi
   return "$status"
+}
+
+# Runs the command after $1, $2 and $3, and passes when it exits with status $2 and its findings
+# are exactly the line $3, or when it prints no finding, when $3 is one of its errors. $1 names
+# the check.
+check() {
+  local name=$1 want=$2 line=$3 out=$WORK/$1.out status=0 findings
+  shift 3
+  "$@" >"$out" 2>"$out.err" || status=$?
+  findings=$(sed -n 's/^  finding: //p' "$out")
+  if [ "$status" -eq "$want" ] &&
+    { [ "$findings" = "$line" ] || { [ -z "$findings" ] && grep -qxF -- "$line" "$out.err"; }; }
+  then
+    echo "$name: exit status $status with \"$line\", as it must"
+    return 0
+  fi
+  cat "$out" "$out.err" >&2
+  echo "$name: exit status $status where $want with \"$line\" was due" >&2
+  return 1
 }
 
 # Keeps the worst of the statuses seen so far in WORST: 2, then 1, then 3, then 0.
@@ -168,11 +236,36 @@ check_watcher() {
     echo "watcher: missed a local contact" >&2
     return 1
   fi
-  cp "$WORK/granted/evidence.json" "$WORK/contact.json"
-  "$EXEC" --evaluate "$WORK/contact.json" --hosts "$WORK/contact.txt" --step granted \
-    >/dev/null && status=0 || status=$?
-  [ "$status" -eq 1 ] || { echo "watcher: a contact did not fail the run" >&2; return 1; }
-  echo "watcher: saw a local contact with 127.0.0.1:$port, and it failed the run"
+  cp "$WORK/granted/written.json" "$WORK/contact.json" || return 1
+  check watcher 1 "the app contacted 127.0.0.1:$port" "$EXEC" --evaluate "$WORK/contact.json" \
+    --hosts "$WORK/contact.txt" --run "$(cat "$WORK/granted/run")" --step granted
+}
+
+# Shows that the evaluation refuses evidence from another run and evidence it has judged before,
+# and that both modes refuse a path outside .local/verify/, also one that leads out through a
+# symlink.
+check_refusals() {
+  local granted=$WORK/granted outside status=0
+  local outside_error="evidence and hosts must lie beneath .local/verify/ in a checkout"
+  cp "$granted/written.json" "$WORK/replayed.json" || return 1
+  check replayed 1 "the evidence is from another run" "$EXEC" --evaluate "$WORK/replayed.json" \
+    --hosts "$granted/hosts.txt" --run "$(uuidgen)" --step granted || status=1
+  check judged 1 "the evidence was judged before" "$EXEC" --evaluate "$granted/evidence.json" \
+    --hosts "$granted/hosts.txt" --run "$(cat "$granted/run")" --step granted || status=1
+  outside=$(mktemp -d) || return 1
+  ln -s "$outside" "$WORK/link" || { rm -rf "$outside"; return 1; }
+  check outside 2 "$outside_error" "$EXEC" --evaluate "$outside/evidence.json" \
+    --hosts "$granted/hosts.txt" --run "$(cat "$granted/run")" --step granted || status=1
+  check link 2 "$outside_error" "$EXEC" --evaluate "$WORK/link/evidence.json" \
+    --hosts "$granted/hosts.txt" --run "$(cat "$granted/run")" --step granted || status=1
+  check write 2 "evidence must lie beneath .local/verify/" "$EXEC" --verify \
+    "$WORK/link/evidence.json" --run "$(uuidgen)" --fixture granted || status=1
+  if [ -e "$outside/evidence.json" ]; then
+    echo "write: the app wrote evidence outside .local/verify/" >&2
+    status=1
+  fi
+  rm -rf "$outside"
+  return "$status"
 }
 
 case $MODE in
@@ -183,14 +276,10 @@ case $MODE in
     for step in granted screenLock denial partial revocation; do
       run_step "$step" "$step" || keep $?
     done
-    status=0
-    run_step granted broken || status=$?
-    if [ "$status" -eq 1 ]; then
-      echo "broken: failed, as it must"
-    else
-      echo "broken: exit status $status where a fail was due" >&2
+    check broken 1 "screenRecording test result is failed (timedOut)" run_step granted broken ||
       keep 1
-    fi
+    check silent 2 "granted: the app wrote no evidence" run_step granted silent || keep 1
+    check_refusals || keep 1
     check_watcher || keep 1
     ;;
   scenario)
