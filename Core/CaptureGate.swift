@@ -68,7 +68,8 @@ public enum AttributeRead: Equatable, Sendable {
 ///
 /// A part that could not be read is nil and makes the element incomplete. The gate stops on an
 /// incomplete element, but first it reports what the parts it has show, so a secure text field
-/// or an excluded owner is logged as such even when another read failed.
+/// or an excluded owner is logged as such even when another read failed or Accessibility access
+/// was missing for it.
 ///
 /// Outside `Core` the only way to make one is `reading(role:subrole:owner:)`, and the properties
 /// cannot change. The gate checks every element again.
@@ -84,13 +85,20 @@ public struct FocusedElement: Equatable, Sendable {
   public let owner: String?
   /// False when the subrole read failed, which nil alone cannot say.
   let subroleWasRead: Bool
+  /// True when the role or the subrole read said that Accessibility access is missing. The
+  /// element is then incomplete, and the gate reports the missing permission and not a fault.
+  let permissionMissing: Bool
 
   /// Makes an element without any check. `reading(role:subrole:owner:)` is the checked way.
-  init(role: String?, subrole: String?, owner: String?, subroleWasRead: Bool = true) {
+  init(
+    role: String?, subrole: String?, owner: String?, subroleWasRead: Bool = true,
+    permissionMissing: Bool = false
+  ) {
     self.role = role
     self.subrole = subrole
     self.owner = owner
     self.subroleWasRead = subroleWasRead
+    self.permissionMissing = permissionMissing
   }
 
   /// The element with every malformed part removed, so that nothing compares against a name the
@@ -101,7 +109,7 @@ public struct FocusedElement: Equatable, Sendable {
     let subroleIsUsable = subrole?.isWellFormedName ?? true
     return FocusedElement(
       role: role, subrole: subroleIsUsable ? subrole : nil, owner: owner,
-      subroleWasRead: subroleWasRead && subroleIsUsable)
+      subroleWasRead: subroleWasRead && subroleIsUsable, permissionMissing: permissionMissing)
   }
 
   /// Whether the role, the subrole and the owner were all read. Only a checked element answers
@@ -120,18 +128,17 @@ public struct FocusedElement: Equatable, Sendable {
   /// The role must be a string. The subrole may be absent, and when it is there it must be a
   /// string. Each string, and the owner, must be a well-formed name. A part that is anything else
   /// is left out, and the element is incomplete, which stops capture as a fault unless the other
-  /// parts show a secure text field or an excluded owner.
+  /// parts show a secure text field or an excluded owner. A read that says Accessibility access
+  /// is missing leaves its part out in the same way, and the stop is then a missing permission.
   public static func reading(role: AttributeRead, subrole: AttributeRead, owner: String?)
     -> Reading<FocusedElement?>
   {
-    if role == .permissionMissing || subrole == .permissionMissing { return .permissionMissing }
     let roleName: String? = if case .string(let name) = role { name } else { nil }
-    let element =
-      switch subrole {
-      case .absent: FocusedElement(role: roleName, subrole: nil, owner: owner)
-      case .string(let name): FocusedElement(role: roleName, subrole: name, owner: owner)
-      default: FocusedElement(role: roleName, subrole: nil, owner: owner, subroleWasRead: false)
-      }
+    let subroleName: String? = if case .string(let name) = subrole { name } else { nil }
+    let element = FocusedElement(
+      role: roleName, subrole: subroleName, owner: owner,
+      subroleWasRead: subroleName != nil || subrole == .absent,
+      permissionMissing: role == .permissionMissing || subrole == .permissionMissing)
     return .known(element.checked)
   }
 }
@@ -235,7 +242,11 @@ public enum CaptureGate {
     var focusUnread = conditions.focusedElement.unknownReason
     if case .known(let read?) = conditions.focusedElement {
       element = read.checked
-      if element?.isComplete == false { focusUnread = .captureFault }
+      if read.permissionMissing {
+        focusUnread = .permissionMissing
+      } else if element?.isComplete == false {
+        focusUnread = .captureFault
+      }
     }
     let exclusions =
       if case .known(let list) = conditions.exclusions { list } else { ExclusionList() }

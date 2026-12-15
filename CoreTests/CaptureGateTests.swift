@@ -402,12 +402,49 @@ struct FocusedElementReadingTests {
   }
 
   @Test func missingAccessibilityOnEitherReadIsAMissingPermission() {
-    #expect(
-      FocusedElement.reading(role: .permissionMissing, subrole: .absent, owner: editor)
-        == .permissionMissing)
-    #expect(
-      FocusedElement.reading(role: .string("AXTextField"), subrole: .permissionMissing, owner: nil)
-        == .permissionMissing)
+    let reads = [
+      FocusedElement.reading(role: .permissionMissing, subrole: .absent, owner: editor),
+      FocusedElement.reading(
+        role: .string("AXTextField"), subrole: .permissionMissing, owner: editor),
+      FocusedElement.reading(role: .permissionMissing, subrole: .permissionMissing, owner: nil),
+    ]
+    for read in reads {
+      #expect(
+        CaptureGate.decide(conditions { $0.focusedElement = read }).shared == .permissionMissing
+      )
+    }
+  }
+
+  @Test(arguments: [Reading<Bool>.known(false), .known(true)])
+  func missingAccessibilityBesideAKnownStopReportsTheKnownStop(secureInput: Reading<Bool>) {
+    let secure: [Reading<FocusedElement?>] = [
+      FocusedElement.reading(
+        role: .permissionMissing, subrole: .string("AXSecureTextField"), owner: editor),
+      FocusedElement.reading(
+        role: .string("AXSecureTextField"), subrole: .permissionMissing, owner: editor),
+    ]
+    let excluded: [Reading<FocusedElement?>] = [
+      FocusedElement.reading(
+        role: .permissionMissing, subrole: .absent, owner: "com.apple.Passwords"),
+      FocusedElement.reading(
+        role: .permissionMissing, subrole: .permissionMissing, owner: "com.apple.Passwords"),
+    ]
+    for read in secure {
+      let decision = CaptureGate.decide(
+        conditions {
+          $0.focusedElement = read
+          $0.secureInput = secureInput
+        })
+      #expect(decision.shared == .secureTextField)
+    }
+    for read in excluded {
+      let decision = CaptureGate.decide(
+        conditions {
+          $0.focusedElement = read
+          $0.secureInput = secureInput
+        })
+      #expect(decision.shared == .excludedApp)
+    }
   }
 }
 
