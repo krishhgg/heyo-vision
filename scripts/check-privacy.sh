@@ -51,22 +51,34 @@ check_source() {
   return 1
 }
 
-# $1: build products folder. Reads libCore.a and every Mach-O file in the app bundle, following
-# symlinks. The ModelClient framework is the one exemption.
+# $1: build products folder. Reads libCore.a and every Mach-O file anywhere in an app bundle,
+# following symlinks and reading every architecture. The one exemption is the executable of the
+# app's own ModelClient framework.
 check_binaries() {
   local list=$WORK/binaries syms=$WORK/symbols hits=$WORK/hits bin kind status found=0 count=0
-  [ -f "$1/libCore.a" ] || { echo "no libCore.a in $1" >&2; return 2; }
-  find -L "$1" -type f -path '*.app/Contents/*' \
-    ! -path '*.app/Contents/Frameworks/ModelClient.framework/*' -print0 >"$list" || return 2
-  printf '%s\0' "$1/libCore.a" >>"$list"
+  local core=$1/libCore.a
+  local exempt='^[^/]+\.app/Contents/Frameworks/ModelClient\.framework/(Versions/[^/]+/)?ModelClient$'
+  [ -d "$1" ] || { echo "no products folder at $1" >&2; return 2; }
+  printf '%s\0' "$core" >"$list"
+  find -L "$1" -type f -path '*.app/*' -print0 >>"$list" || return 2
   while IFS= read -r -d '' bin; do
+    [[ ${bin#"$1"/} =~ $exempt ]] && continue
+    [ -f "$bin" ] && [ -r "$bin" ] || { echo "cannot read $bin" >&2; return 2; }
     kind=$(file -b "$bin") || { echo "file cannot read $bin" >&2; return 2; }
-    case $kind in *Mach-O* | *"ar archive"*) ;; *) continue ;; esac
+    case $kind in
+      *Mach-O* | *"ar archive"*) ;;
+      *)
+        [ "$bin" != "$core" ] || { echo "libCore.a is not an archive" >&2; return 2; }
+        continue
+        ;;
+    esac
     count=$((count + 1))
-    nm -a "$bin" >"$syms" 2>/dev/null || { echo "nm cannot read $bin" >&2; return 2; }
+    nm -arch all -a "$bin" >"$syms" 2>/dev/null || { echo "nm cannot read $bin" >&2; return 2; }
+    [ "$bin" != "$core" ] || [ -s "$syms" ] || { echo "libCore.a has no symbols" >&2; return 2; }
     xcrun swift-demangle <"$syms" >"$syms.demangled" || return 2
-    otool -L "$bin" >>"$syms" 2>/dev/null || { echo "otool cannot read $bin" >&2; return 2; }
-    strings -a "$bin" >"$syms.strings" || return 2
+    otool -arch all -L "$bin" >>"$syms" 2>/dev/null ||
+      { echo "otool cannot read $bin" >&2; return 2; }
+    strings -arch all -a "$bin" >"$syms.strings" || return 2
     status=0
     grep -hE "$BINARY_NET" "$syms" "$syms.demangled" >"$hits" || status=$?
     [ "$status" -le 1 ] || return 2
@@ -131,11 +143,11 @@ without() {
   (PATH="$dir:$PATH" && "$@")
 }
 
-# $1: name, $2: -static for a library that stands in for libCore.a or empty for a dylib,
-# $3: the Swift source.
+# $1: name, $2: compiler flags, where -static makes a library that stands in for libCore.a
+# and anything else makes a dylib, $3: the Swift source.
 compile() {
   local out="$1.dylib"
-  [ -z "$2" ] || out="lib$1.a"
+  [ "$2" != -static ] || out="lib$1.a"
   echo "$3" >"$SELF_TEST_DIR/$1.swift"
   (cd "$SELF_TEST_DIR" && xcrun swiftc -parse-as-library -module-name Fake -emit-library $2 \
     -o "$out" "$1.swift" 2>/dev/null)
@@ -194,7 +206,11 @@ self_test() {
     compile host "" "$foundation; public func h() -> [String] { Host(name: \"a.example\").addresses }" &&
     compile image "" 'import SwiftUI; public func i() -> some View { AsyncImage(url: nil) }' &&
     compile reflect "" "$foundation; public func r() -> Bool {
-      NSClassFromString(\"NSURLSession\") != nil }" ||
+      NSClassFromString(\"NSURLSession\") != nil }" &&
+    compile intel "-target x86_64-apple-macos14.0" \
+      'import Darwin; public func k() -> Int32 { socket(2, 1, 0) }' &&
+    lipo -create "$SELF_TEST_DIR/clean.dylib" "$SELF_TEST_DIR/intel.dylib" \
+      -output "$SELF_TEST_DIR/fat.dylib" ||
     { echo "self-test cannot compile" >&2; return 2; }
   cp "$SELF_TEST_DIR/libclean.a" "$PRODUCTS/libCore.a"
   cp "$SELF_TEST_DIR/clean.dylib" "$app/MacOS/Fake App"
@@ -234,9 +250,21 @@ self_test() {
   rejects_binary "a DNS call in libCore.a fails" libdns.a "$PRODUCTS/libCore.a"
   rejects_binary "URLSession in another embedded framework fails" net.dylib \
     "$app/Frameworks/Other.framework/Other"
+  rejects_binary "URLSession at the root of the app bundle fails" net.dylib "$app/../helper"
+  rejects_binary "URLSession in a framework nested in ModelClient fails" net.dylib \
+    "$app/Frameworks/ModelClient.framework/Frameworks/Other.framework/Other"
+  rejects_binary "a networking call in one slice of a universal binary fails" fat.dylib \
+    "$app/MacOS/Fake App"
   ln -s "$SELF_TEST_DIR/net.dylib" "$app/MacOS/helper"
   expect 1 "a symlink to a networking binary fails" check_binaries "$PRODUCTS"
   rm "$app/MacOS/helper"
+  mkdir -p "$app/Resources" && cp "$SELF_TEST_DIR/net.dylib" "$app/Resources/blob"
+  chmod 000 "$app/Resources/blob"
+  expect 2 "an unreadable file in the bundle is an error, not a pass" check_binaries "$PRODUCTS"
+  rm -f "$app/Resources/blob"
+  : >"$PRODUCTS/libCore.a"
+  expect 2 "an empty libCore.a is an error, not a pass" check_binaries "$PRODUCTS"
+  cp "$SELF_TEST_DIR/libclean.a" "$PRODUCTS/libCore.a"
   expect 2 "a failing otool is an error, not a pass" without otool check_binaries "$PRODUCTS"
   expect 2 "a failing nm is an error, not a pass" without nm check_binaries "$PRODUCTS"
   expect 2 "a failing file tool is an error, not a pass" without file check_binaries "$PRODUCTS"

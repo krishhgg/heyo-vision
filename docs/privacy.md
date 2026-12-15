@@ -47,4 +47,4 @@ Nothing else is sent. Camera frames, raw gaze estimates, cursor paths, numeric l
 - The `verify` run records every host the app contacts. Until a provider exists it fails on any host. After that it fails on any host outside the provider's. This arrives with the app shell pull request.
 - Replay tests feed synthetic secrets through the capture gate and the filter rules and check that nothing reaches the buffer or the logs. These arrive with the capture gate.
 
-CI also runs `scripts/check-privacy.sh --self-test`, which plants one violation of each kind in a temporary folder and fails if the checks miss it.
+`docs/decisions.md` lists what these checks cannot see. CI also runs `scripts/check-privacy.sh --self-test`, which plants one violation of each kind in a temporary folder and fails if the checks miss it.
