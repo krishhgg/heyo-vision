@@ -255,9 +255,11 @@ public struct GateReadings: Sendable {
   /// tickets came or every reading was discarded after it started, a read that started later has
   /// already been current, or it started at a time that was not usable or was before the newest
   /// one. A read that is not current may have sampled the dictionary before a notice. It can show
-  /// a lock and nothing else. It neither confirms a lock notice nor ends a lock, it does not end a
-  /// resignation, and what it says of the console is not kept, so it neither replaces a newer
-  /// reading or notice nor puts off the next read. Returns whether the read was current.
+  /// a lock. It neither confirms a lock notice nor ends a lock, it does not end a resignation, and
+  /// it does not set the console reading, so it neither replaces a newer reading or notice nor
+  /// puts off the next read. Its result is still compared with what the session was last shown or
+  /// told to be. A difference discards the focus reading, and a result other than unlocked is
+  /// what the next result is compared with. Returns whether the read was current.
   @discardableResult
   public mutating func finishSessionRead(
     _ ticket: SessionTicket, _ observation: SessionObservation?
