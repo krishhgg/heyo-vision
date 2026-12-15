@@ -26,7 +26,7 @@ BINARY_NET="$BINARY_NET|[[:space:]]_res_[a-z0-9_]*(query|search|send)$|/($FRAMEW
 # Tracked files are denied by default. A file passes when it sits in the folder for synthetic
 # fixtures or in the asset catalog, or when its path is on this list and its content is text.
 OPEN_DIRS='^(Fixtures/|App/Assets\.xcassets/)'
-TEXT_PATHS='\.(swift|h|m|mm|c|md|sh|xcconfig)$|^(\.gitignore|\.swift-format|project\.yml)$'
+TEXT_PATHS='\.(swift|h|m|mm|c|md|sh|xcconfig)$|^(\.gitignore|\.swift-format|project\.yml|LICENSE)$'
 TEXT_PATHS="$TEXT_PATHS|^\.github/workflows/[^/]+\.yml$|^Config/Local\.xcconfig\.example$"
 TEXT_MIME='^(text/|application/json$|inode/x-empty$|application/x-empty$)'
 
@@ -192,6 +192,7 @@ self_test() {
   png "$REPO/App/Assets.xcassets/icon.png"
   echo '# Notes' >"$REPO/docs/notes.md"
   echo '{"version": 1}' >"$REPO/.swift-format"
+  echo 'MIT License' >"$REPO/LICENSE"
   echo 'name: Fake' | tee "$REPO/project.yml" >"$REPO/.github/workflows/ci.yml"
   : >"$REPO/App/Empty.swift"
   git -C "$REPO" init -q && git -C "$REPO" add -A
