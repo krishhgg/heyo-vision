@@ -76,7 +76,7 @@ private struct Source {
   /// A sample taken at `taken` arrives when the caller's clock reads `now`.
   mutating func take(_ label: String, takenAt taken: MonotonicTime, arrivingAt now: GateTime) {
     let decision = board.decision(for: .input, sampling: { now })
-    if let sample = HeldSample(.input, takenAt: taken, admittedBy: decision) {
+    if let sample = HeldSample(.input, takenAt: taken, in: now.boot, admittedBy: decision) {
       held.append((sample, label))
     }
   }
@@ -288,7 +288,7 @@ struct StopCounterTests {
   @Test func theCounterSurvivesANewBoot() {
     var gate = GateReadings()
     let first = gate.refresh(at: at(10_000))
-    let sample = HeldSample(.screen, takenAt: host(10_001), admittedBy: first)
+    let sample = HeldSample(.screen, takenAt: host(10_001), in: boot, admittedBy: first)
     #expect(gate.refresh(at: at(10_100)).spans[.screen]?.counter == first.spans[.screen]?.counter)
     _ = gate.decide(live { $0.paused = true }, at: at(10_200))
     _ = gate.decide(live(), at: at(10_250))
@@ -304,7 +304,7 @@ struct StopCounterTests {
   @Test func aFocusResultThatShowsAStopEndsTheSpanBeforeAnyDecision() {
     var gate = GateReadings()
     let first = gate.refresh(at: at(10_000))
-    let sample = HeldSample(.input, takenAt: host(10_010), admittedBy: first)
+    let sample = HeldSample(.input, takenAt: host(10_010), in: boot, admittedBy: first)
     let seen = gate.startFocusRead(frontmostApp: .known(editor), at: at(10_020))
     gate.finishFocusRead(seen, .known(passwordField))
     let later = gate.refresh(at: at(10_100))
@@ -318,9 +318,9 @@ struct StopCounterTests {
     var gate = GateReadings()
     let first = gate.refresh(at: at(10_000))
     let taken = ns(at(10_000).nanoseconds + 1)
-    let sample = try #require(HeldSample(.gaze, takenAt: taken.host, admittedBy: first))
-    #expect(HeldSample(.gaze, takenAt: host(10_000), admittedBy: first) == nil)
-    #expect(HeldSample(.gaze, takenAt: taken.host, admittedBy: nil) == nil)
+    let sample = try #require(HeldSample(.gaze, takenAt: taken.host, in: boot, admittedBy: first))
+    #expect(HeldSample(.gaze, takenAt: host(10_000), in: boot, admittedBy: first) == nil)
+    #expect(HeldSample(.gaze, takenAt: taken.host, in: boot, admittedBy: nil) == nil)
     _ = gate.refresh(at: at(10_200))
     let hold = HeldSample.holdingPeriod.nanoseconds
     #expect(hold == GateReadings.maximumAge.nanoseconds + GateTime.measurementLimit.nanoseconds)
@@ -338,7 +338,8 @@ struct StopCounterTests {
     for oldFocus in [true, false] {
       var gate = GateReadings()
       let first = gate.refresh(at: at(10_000))
-      let sample = try #require(HeldSample(.input, takenAt: host(10_001), admittedBy: first))
+      let sample = try #require(
+        HeldSample(.input, takenAt: host(10_001), in: boot, admittedBy: first))
       for step in Int64(1)...3 { _ = gate.sessionIsDue(at: at(10_000 + 50 * step, slept: -step)) }
       if oldFocus {
         let session = gate.startSessionRead(at: at(10_200, slept: -3))

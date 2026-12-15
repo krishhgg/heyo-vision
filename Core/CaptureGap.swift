@@ -1,5 +1,8 @@
 /// A stretch of time when capture of one stream stopped, and why, so a gap in the data reads as a
 /// stop and not as inactivity. A stop that covers several streams writes one gap for each.
+///
+/// The dates of `start` and `end` are labels from the wall clock. When the wall clock was set back
+/// during the gap, the end date can be before the start date, and the host times give the order.
 public struct CaptureGap: RecordPayload, Codable {
   public static let kind = "captureGap"
 

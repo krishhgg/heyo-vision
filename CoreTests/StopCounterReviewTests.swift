@@ -42,7 +42,7 @@ struct StopCounterReviewTests {
   @Test func confirmationNeedsReadingsAfterTheSample() throws {
     var gate = GateReadings()
     let first = gate.refreshReview(t(0))
-    let sample = try #require(HeldSample(.input, takenAt: t(1).host, admittedBy: first))
+    let sample = try #require(HeldSample(.input, takenAt: t(1).host, in: boot, admittedBy: first))
     // A password field gains focus at +1 and keeps it. No more focus or session reads.
     for step in 1...3 {
       _ = gate.sessionIsDue(at: t(step * 50, -step))
@@ -54,7 +54,7 @@ struct StopCounterReviewTests {
   @Test func manySmallShrinksCannotSubstituteForFreshReadings() throws {
     var gate = GateReadings()
     let first = gate.refreshReview(t(0))
-    let sample = try #require(HeldSample(.input, takenAt: t(1).host, admittedBy: first))
+    let sample = try #require(HeldSample(.input, takenAt: t(1).host, in: boot, admittedBy: first))
     for step in 1...160 {
       _ = gate.sessionIsDue(at: t(step, -step))
     }
@@ -73,7 +73,7 @@ struct StopCounterReviewTests {
     // Secure input ends at +240. An older timestamp arrives after the failed decision.
     board.publish(gate.decide(live(), at: delayed))
     let admission = board.decision(for: .input) { t(245) }
-    let sample = HeldSample(.input, takenAt: t(220).host, admittedBy: admission)
+    let sample = HeldSample(.input, takenAt: t(220).host, in: boot, admittedBy: admission)
     for ms in [250, 450, 550] { board.publish(gate.refreshReview(t(ms))) }
     #expect(sample?.verdict(under: board.decision(for: .input) { t(551) }) != .keep)
   }
@@ -87,7 +87,7 @@ struct StopCounterReviewTests {
     // A sample at +100 arrives after 20 ms of sleep, when host time is unchanged.
     let resumed = gate.refreshReview(t(120, 20))
     #expect(stopped.host == resumed.host)
-    let sample = HeldSample(.input, takenAt: t(100).host, admittedBy: resumed)
+    let sample = HeldSample(.input, takenAt: t(100).host, in: boot, admittedBy: resumed)
     _ = gate.refreshReview(t(320, 20))
     let confirmation = gate.refreshReview(t(421, 20))
     #expect(sample?.verdict(under: confirmation) != .keep)
@@ -96,7 +96,7 @@ struct StopCounterReviewTests {
   @Test func aLaterStopCanDropMoreThan301Milliseconds() throws {
     var gate = GateReadings()
     let first = gate.refreshReview(t(0))
-    let sample = try #require(HeldSample(.input, takenAt: t(1).host, admittedBy: first))
+    let sample = try #require(HeldSample(.input, takenAt: t(1).host, in: boot, admittedBy: first))
     _ = gate.refreshReview(t(200))
     let last = gate.refreshReview(t(300))
     #expect(sample.verdict(under: last) == .hold)
@@ -142,7 +142,7 @@ struct StopCounterAdditionalReviewTests {
     // Secure input is observed at +200 and remains on until +240.
     gate.noteClockRetry(live(secure: true), clockFailedAt: UInt64(t(200).nanoseconds))
     let stale = gate.decide(live(), at: delayed)
-    let sample = HeldSample(.input, takenAt: t(220).host, admittedBy: stale)
+    let sample = HeldSample(.input, takenAt: t(220).host, in: boot, admittedBy: stale)
     _ = gate.refreshReview(t(250))
     _ = gate.refreshReview(t(450))
     let confirmation = gate.refreshReview(t(550))
@@ -155,7 +155,8 @@ struct StopCounterAdditionalReviewTests {
     board.publish(gate.refreshReview(t(0)))
     // Secure input from +35 to +65, with no decision or notice in that interval.
     let admission = board.decision(for: .input) { t(50) }
-    let sample = try #require(HeldSample(.input, takenAt: t(50).host, admittedBy: admission))
+    let sample = try #require(
+      HeldSample(.input, takenAt: t(50).host, in: boot, admittedBy: admission))
     for ms in [100, 200, 300, 400] { board.publish(gate.refreshReview(t(ms))) }
     #expect(sample.verdict(under: board.decision(for: .input) { t(410) }) == .keep)
   }
@@ -183,8 +184,8 @@ struct StopCounterAdditionalReviewTests {
   @Test func aPermissionResultEndsOnlyTheAffectedSpan() throws {
     var gate = GateReadings()
     let first = gate.refreshReview(t(0))
-    let input = try #require(HeldSample(.input, takenAt: t(10).host, admittedBy: first))
-    let gaze = try #require(HeldSample(.gaze, takenAt: t(10).host, admittedBy: first))
+    let input = try #require(HeldSample(.input, takenAt: t(10).host, in: boot, admittedBy: first))
+    let gaze = try #require(HeldSample(.gaze, takenAt: t(10).host, in: boot, admittedBy: first))
     let poll = gate.startPermissionRead(at: t(20))
     var revoked = granted
     revoked[.gaze] = .permissionMissing
@@ -200,7 +201,8 @@ struct StopCounterAdditionalReviewTests {
     for i in 0...13 {
       var gate = GateReadings()
       let first = gate.refreshReview(t(0))
-      let sample = try #require(HeldSample(.input, takenAt: t(10).host, admittedBy: first))
+      let sample = try #require(
+        HeldSample(.input, takenAt: t(10).host, in: boot, admittedBy: first))
       switch i {
       case 0:
         gate.note(.locked, at: t(20))
@@ -250,7 +252,7 @@ struct StopCounterAdditionalReviewTests {
   @Test func aBootChangeRejectsAlreadyHeldSamples() throws {
     var gate = GateReadings()
     let first = gate.refreshReview(t(0))
-    let sample = try #require(HeldSample(.input, takenAt: t(10).host, admittedBy: first))
+    let sample = try #require(HeldSample(.input, takenAt: t(10).host, in: boot, admittedBy: first))
     let after = gate.refreshReview(t(400, boot: other))
     #expect(sample.verdict(under: after) == .drop)
   }

@@ -1,6 +1,7 @@
-import Core
 import Foundation
 import Testing
+
+@testable import Core
 
 private let a = UUID(uuidString: "00000000-0000-0000-0000-0000000000F1")!
 private let b = UUID(uuidString: "00000000-0000-0000-0000-0000000000F2")!
@@ -470,12 +471,8 @@ struct StopCounterRandomRunTests {
       case 10:
         let end = RecordTime(boot: boot, monotonic: host(now - slept), date: date(wall))
         gaps += tracker.flush(at: end)
-        made = []
       default:
-        if random.next(4) == 0 {
-          (boot, now, slept) = (UUID(), 1_000 + random.next(1_000), 0)
-          made = []
-        }
+        if random.next(4) == 0 { (boot, now, slept) = (UUID(), 1_000 + random.next(1_000), 0) }
       }
     }
     gaps += tracker.flush(

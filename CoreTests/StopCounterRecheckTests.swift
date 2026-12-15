@@ -46,7 +46,8 @@ struct StopCounterRecheckTests {
       let allow = g.refreshProbe(t(0))
       let focus = g.startFocusRead(frontmostApp: live().frontmostApp, at: t(10))
       let session = g.startSessionRead(at: t(10))
-      let sample = try #require(HeldSample(.input, takenAt: t(11).host, admittedBy: allow))
+      let sample = try #require(
+        HeldSample(.input, takenAt: t(11).host, in: boot, admittedBy: allow))
       g.finishFocusRead(focus, .known(nil))
       g.finishSessionRead(session, unlocked)
       for step in 1...13 {
@@ -97,7 +98,8 @@ struct StopCounterRecheckTests {
       let board = PublishedDecision()
       board.publish(g.refreshProbe(t(0)))
       let sample = try #require(
-        HeldSample(.input, takenAt: t(45).host, admittedBy: board.decision(for: .input) { t(46) }))
+        HeldSample(
+          .input, takenAt: t(45).host, in: boot, admittedBy: board.decision(for: .input) { t(46) }))
       var l = live()
       if kind == 0 { l.secureInput = true }
       if kind == 1 { l.paused = true }
@@ -131,7 +133,8 @@ struct StopCounterRecheckTests {
       }
       board.publish(g.decide(live(), at: delayed))
       let held = HeldSample(
-        .input, takenAt: awake(150).host, admittedBy: board.decision(for: .input) { awake(151) })
+        .input, takenAt: awake(150).host, in: boot,
+        admittedBy: board.decision(for: .input) { awake(151) })
       for ms: UInt64 in [200, 400, 460] { board.publish(g.refreshProbe(awake(ms))) }
       #expect(held?.verdict(under: board.decision(for: .input) { awake(461) }) != .keep)
     }

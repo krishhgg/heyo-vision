@@ -359,18 +359,20 @@ public struct GateReadings: Sendable {
 
   /// Decides when the clock sample for this decision failed, from the one continuous clock read
   /// that the sample took. No reading that needs a time counts, so every stream stops, and once
-  /// no sample has succeeded for `maximumAge`, the missing lock reading is a fault. The read
-  /// stands for the decision's time in the comparison with the previous decision's `validUntil`,
-  /// and a time before it no longer counts.
+  /// no sample has succeeded for `maximumAge`, the missing lock reading is a fault. A time whose
+  /// continuous read is before the read no longer counts. The later of the read and the newest
+  /// continuous read the gate was given in the boot, capped at `Int64.max`, is the decision's
+  /// `read`. The fault uses the full unsigned read. The host estimate uses the capped read. The
+  /// expiry comparison uses the later of the capped read and the newest `GateTime.nanoseconds`.
   public mutating func decide(_ live: LiveConditions, clockFailedAt continuous: UInt64)
     -> GateDecision
   {
     if latest == nil, firstFailure == nil { firstFailure = continuous }
     let since = latest.map { UInt64($0.nanoseconds) } ?? firstFailure ?? continuous
-    let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
     newestRead = max(newestRead, continuous)
+    let fault = newestRead >= since && newestRead - since >= Self.maximumAge.nanoseconds
     let answer = conclude(live, at: nil, clockFault: fault)
-    let read = Int64(clamping: continuous)
+    let read = Int64(clamping: newestRead)
     return record(answer, at: nil, now: read, read: read)
   }
 
@@ -379,8 +381,10 @@ public struct GateReadings: Sendable {
   /// transition, as in `decide`. A stream they would stop, judged at the previous time the gate
   /// was given, has its allowed span ended, so a retry that succeeds can allow it only with a new
   /// counter and `allowedSince`. `continuous` is the one continuous clock read the failed sample
-  /// took, and a time before it no longer counts.
+  /// took, and a time before it no longer counts. When the gate has had no time, the first such
+  /// read starts the `maximumAge` of the clock fault, as a failed decision's does.
   public mutating func noteClockRetry(_ live: LiveConditions, clockFailedAt continuous: UInt64) {
+    if latest == nil, firstFailure == nil { firstFailure = continuous }
     newestRead = max(newestRead, continuous)
     let answer = conclude(live, at: latest, clockFault: false)
     end(CaptureStream.allCases.filter { !answer.allows($0) })
