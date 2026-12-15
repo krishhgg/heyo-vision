@@ -359,9 +359,11 @@ public struct GateReadings: Sendable {
 
   /// Decides when the clock sample for this decision failed, from the one continuous clock read
   /// that the sample took. No reading that needs a time counts, so every stream stops, and once
-  /// no sample has succeeded for `maximumAge`, the missing lock reading is a fault. The read
-  /// stands for the decision's time in the comparison with the previous decision's `validUntil`,
-  /// and a time before it no longer counts.
+  /// no sample has succeeded for `maximumAge`, the missing lock reading is a fault. A time whose
+  /// continuous read is before the read no longer counts. The later of the read and the newest
+  /// continuous read the gate was given in the boot is the decision's `read`. It stands for the
+  /// decision's time in the comparison with the previous decision's `validUntil` and in the
+  /// decision's `host`.
   public mutating func decide(_ live: LiveConditions, clockFailedAt continuous: UInt64)
     -> GateDecision
   {
@@ -370,7 +372,7 @@ public struct GateReadings: Sendable {
     let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
     newestRead = max(newestRead, continuous)
     let answer = conclude(live, at: nil, clockFault: fault)
-    let read = Int64(clamping: continuous)
+    let read = Int64(clamping: newestRead)
     return record(answer, at: nil, now: read, read: read)
   }
 
