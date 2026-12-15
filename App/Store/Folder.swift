@@ -2,52 +2,112 @@ import Foundation
 
 let newline = UInt8(ascii: "\n")
 
-/// A folder the store holds open. Each operation names one entry directly inside it and never
-/// follows a symlink, so the store reaches only folders it opened itself. The descriptor closes
-/// when the value is released.
+/// A folder the store holds open. Each operation names one entry directly inside it, looks at
+/// that entry with `fstatat` without following a link before it opens or changes anything, and
+/// checks the entry again through the descriptor it opened. The descriptor closes when the value
+/// is released.
 final class Folder {
-  /// How many levels of folders a walk opens below the folder it starts from. The store's own
-  /// layout is two levels deep, so a deeper folder is one the store did not make.
-  static let depthLimit = 8
+  /// How many levels of folders a removal walks down. A folder found deeper is moved up and
+  /// removed by a later pass, so a deep tree cannot exhaust the stack.
+  static let depthLimit = 16
+  /// The user's flags that stop the store from changing or removing an entry.
+  static let lockFlags = UInt32(UF_IMMUTABLE | UF_APPEND)
 
   let descriptor: Int32
-  /// The folder's path under the store's root, or a full path outside it, for error messages.
+  /// The folder's path under the store's root, for error messages.
   let path: String
+  /// Called with an entry's path under the root each time the store has looked at the entry and
+  /// before it opens or changes it, so a test can change the entry in between or stop the call.
+  var hook: (@Sendable (String) throws -> Void)?
 
-  private init(descriptor: Int32, path: String) {
+  init(descriptor: Int32, path: String) {
     self.descriptor = descriptor
     self.path = path
   }
 
   deinit { close(descriptor) }
 
-  /// Opens the folder at a full path. Unless `followingLink` is set, the last component must not
-  /// be a symlink. Errors inside the folder name paths under `label`.
-  static func open(_ path: String, followingLink: Bool, label: String? = nil) throws -> Folder {
-    let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (followingLink ? 0 : O_NOFOLLOW)
-    let descriptor = Darwin.open(path, flags)
+  /// Opens the folder at a full path. Its last component must not be a link.
+  static func open(_ path: String) throws -> Folder {
+    let descriptor = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard descriptor >= 0 else { throw failure(errno, path) }
-    return Folder(descriptor: descriptor, path: label ?? path)
+    return Folder(descriptor: descriptor, path: "")
   }
 
-  /// Opens the folder `name`, and first creates it at 0700 if `create` is set.
-  func folder(_ name: String, create: Bool = false) throws -> Folder {
-    if create, mkdirat(descriptor, name, 0o700) != 0, errno != EEXIST { throw failure(name) }
-    let child = openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard child >= 0 else { throw failure(name) }
-    return Folder(descriptor: child, path: subpath(name))
-  }
-
-  /// The entry `name` as it is, without following a symlink, or nil when there is none.
+  /// The entry `name` as it is, without following a link, or nil when there is none.
   func status(of name: String) throws -> stat? {
     var status = stat()
-    if fstatat(descriptor, name, &status, AT_SYMLINK_NOFOLLOW) == 0 { return status }
-    if errno == ENOENT { return nil }
-    throw failure(name)
+    guard fstatat(descriptor, name, &status, AT_SYMLINK_NOFOLLOW) == 0 else {
+      if errno == ENOENT { return nil }
+      throw failure(name)
+    }
+    try hook?(subpath(name))
+    return status
   }
 
-  /// The names of the entries in this folder.
-  func names() throws -> [String] {
+  /// Opens the folder `name` and sets it to 0700, after creating it if `create` is set. A folder
+  /// its owner cannot read but can search is opened for search to restore its mode first.
+  func folder(_ name: String, create: Bool = false) throws -> Folder {
+    if create, mkdirat(descriptor, name, 0o700) != 0, errno != EEXIST { throw failure(name) }
+    guard let entry = try status(of: name) else { throw POSIXError(.ENOENT) }
+    guard entry.isFolder else { throw StoreError.unsupportedEntry(subpath(name)) }
+    let flags = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    var opened = openat(descriptor, name, O_RDONLY | flags)
+    if opened < 0, errno == EACCES {
+      let search = openat(descriptor, name, O_SEARCH | flags)
+      if search >= 0 {
+        defer { close(search) }
+        try settle(search, name, mode: 0o700)
+      }
+      opened = openat(descriptor, name, O_RDONLY | flags)
+    }
+    guard opened >= 0 else { throw failure(name) }
+    let folder = Folder(descriptor: opened, path: subpath(name))
+    folder.hook = hook
+    try settle(opened, name, mode: 0o700)
+    return folder
+  }
+
+  /// Opens the file `name` for reading, or with `writing` for appending, creating it at 0600 if
+  /// it is missing, and sets it to 0600. Anything but a regular file with one link is refused
+  /// before it is opened and again through the descriptor, and opening a special file never
+  /// blocks. Returns nil when there is nothing to read.
+  func file(_ name: String, writing: Bool) throws -> FileHandle? {
+    if let entry = try status(of: name) {
+      guard entry.isPlain else { throw StoreError.unsupportedEntry(subpath(name)) }
+    } else if !writing {
+      return nil
+    }
+    let access = writing ? O_RDWR | O_APPEND | O_CREAT : O_RDONLY
+    let opened = openat(descriptor, name, access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+    guard opened >= 0 else { throw failure(name) }
+    let handle = FileHandle(fileDescriptor: opened, closeOnDealloc: true)
+    try settle(opened, name, mode: 0o600)
+    return handle
+  }
+
+  /// Checks the entry `name` open at `opened`, clears the user's immutable and append-only flags
+  /// and sets `mode`. A file must be a regular file with one link.
+  private func settle(_ opened: Int32, _ name: String, mode: mode_t) throws {
+    var status = stat()
+    guard fstat(opened, &status) == 0 else { throw failure(name) }
+    guard status.isFolder ? mode == 0o700 : status.isPlain && mode == 0o600 else {
+      throw StoreError.unsupportedEntry(subpath(name))
+    }
+    let locks = status.st_flags & Folder.lockFlags
+    guard locks == 0 || fchflags(opened, status.st_flags & ~locks) == 0,
+      status.st_mode & 0o7777 == mode || fchmod(opened, mode) == 0
+    else { throw failure(name) }
+  }
+
+  /// Sets this folder to 0700 through its own descriptor.
+  func settle() throws {
+    try settle(descriptor, "", mode: 0o700)
+  }
+
+  /// Calls `body` with the name of each entry in this folder, one at a time, so a folder with
+  /// many entries never has all their names in memory.
+  func forEachName(_ body: (String) throws -> Void) throws {
     let copy = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     guard copy >= 0 else { throw failure("") }
     guard let stream = fdopendir(copy) else {
@@ -56,108 +116,97 @@ final class Folder {
       throw error
     }
     defer { closedir(stream) }
-    var names: [String] = []
     while true {
       errno = 0
       guard let entry = readdir(stream) else { break }
       let name = withUnsafeBytes(of: entry.pointee.d_name) {
         String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
       }
-      if name != "." && name != ".." { names.append(name) }
+      if name != "." && name != ".." { try body(name) }
     }
     guard errno == 0 else { throw failure("") }
-    return names
   }
 
-  /// Opens the plain file `name`. A symlink, a folder, a special file or a file with more than one
-  /// link is refused, and opening a special file never blocks.
-  func file(_ name: String, _ flags: Int32) throws -> FileHandle {
-    let opened = openat(descriptor, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-    guard opened >= 0 else { throw failure(name) }
-    let handle = FileHandle(fileDescriptor: opened, closeOnDealloc: true)
-    var status = stat()
-    guard fstat(opened, &status) == 0 else { throw failure(name) }
-    guard status.st_mode & S_IFMT == S_IFREG, status.st_nlink == 1 else {
-      throw StoreError.unsupportedEntry(subpath(name))
-    }
-    return handle
-  }
-
-  func read(_ name: String) throws -> Data {
-    try file(name, O_RDONLY).readToEnd() ?? Data()
-  }
-
-  /// The bytes of the plain file `name`, or nil when there is no entry of that name.
-  func readIfPresent(_ name: String) throws -> Data? {
-    do {
-      return try read(name)
-    } catch let error as POSIXError where error.code == .ENOENT {
-      return nil
-    }
-  }
-
-  /// Creates the file `name` at 0600. It must not exist yet.
-  func create(_ name: String, contents: Data) throws {
-    try file(name, O_WRONLY | O_CREAT | O_EXCL).write(contentsOf: contents)
-  }
-
-  /// Appends `line` to the file `name` in one write. If the file ends in a torn line, a newline
-  /// goes first, so the new line starts on its own and the torn bytes stay as they are.
+  /// Appends `line`, which ends in a newline, to the file `name`. If the file ends in a torn
+  /// line, a newline goes first, so the new line starts on its own and the torn bytes stay as
+  /// they are. Once every byte but the final newline is in the file, the line counts as written
+  /// even if that newline fails, because a reader takes a last line without one and the next
+  /// append writes the newline first. So a caller that sees an error knows the record is not in
+  /// the log, and a retry cannot write it twice.
   func append(_ line: Data, to name: String) throws {
-    let handle = try file(name, O_RDWR | O_APPEND | O_CREAT)
-    let size = try handle.seekToEnd()
-    var bytes = line
-    if size > 0 {
-      try handle.seek(toOffset: size - 1)
-      if try handle.read(upToCount: 1) != Data([newline]) { bytes.insert(newline, at: 0) }
+    guard let handle = try file(name, writing: true) else { return }
+    let opened = handle.fileDescriptor
+    var status = stat()
+    var last = newline
+    guard fstat(opened, &status) == 0,
+      status.st_size == 0 || pread(opened, &last, 1, status.st_size - 1) == 1
+    else { throw failure(name) }
+    let bytes = last == newline ? line : Data([newline]) + line
+    var written = 0
+    while written < bytes.count {
+      let count = bytes.withUnsafeBytes {
+        write(opened, $0.baseAddress! + written, $0.count - written)
+      }
+      if count > 0 {
+        written += count
+      } else if count < 0, errno == EINTR {
+        continue
+      } else if written == bytes.count - 1 {
+        return
+      } else {
+        throw count == 0 ? POSIXError(.EIO) : failure(name)
+      }
     }
-    try handle.write(contentsOf: bytes)
   }
 
-  /// Renames the entry `name` to `newName` in `target`. With `replacing` unset, an existing
-  /// entry of that name makes it fail.
-  func move(_ name: String, to target: Folder, as newName: String, replacing: Bool) throws {
-    let moved =
-      replacing
-      ? renameat(descriptor, name, target.descriptor, newName)
-      : renameatx_np(descriptor, name, target.descriptor, newName, UInt32(RENAME_EXCL))
-    guard moved == 0 else { throw failure(name) }
+  /// Renames the entry `name` to `newName` in `target`. An entry already at `newName` makes it
+  /// fail, so a rename never replaces anything.
+  func move(_ name: String, to target: Folder, as newName: String) throws {
+    guard renameatx_np(descriptor, name, target.descriptor, newName, UInt32(RENAME_EXCL)) == 0
+    else { throw failure(name) }
   }
 
-  /// Removes the entry `name` and everything in it, down to `depth` levels of folders. A symlink
-  /// or a file with more than one link loses this name and is never followed or changed.
-  func remove(_ name: String, depth: Int = Folder.depthLimit) throws {
-    guard let status = try status(of: name) else { return }
-    let isFolder = status.st_mode & S_IFMT == S_IFDIR
-    if isFolder {
-      guard depth > 0 else { throw StoreError.unsupportedEntry(subpath(name)) }
-      if status.st_mode & 0o700 != 0o700 { try setMode(of: name, to: 0o700) }
+  /// Removes the name `name`. A link, a special file or a file with more than one link loses
+  /// this name and nothing else changes.
+  func unlink(_ name: String) throws {
+    guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else { throw failure(name) }
+  }
+
+  /// Removes every entry in this folder but `keeping`, without following a link. A folder is
+  /// emptied first, down to `depth` levels, and a folder found at that depth is moved into `top`
+  /// under a new name for a later pass. Each pass lists the folder again, until a pass removes
+  /// nothing, so neither a deep tree nor a folder with many entries exhausts memory. An entry it
+  /// cannot remove does not stop it from removing the others, and its error is thrown at the end.
+  func removeAll(except keeping: String? = nil, top: Folder, depth: Int = depthLimit) throws {
+    var firstError: (any Error)?
+    var removed = true
+    while removed {
+      removed = false
+      try forEachName { name in
+        guard name != keeping else { return }
+        do {
+          try remove(name, top: top, depth: depth)
+          removed = true
+        } catch {
+          firstError = firstError ?? error
+        }
+      }
+    }
+    if let firstError { throw firstError }
+  }
+
+  private func remove(_ name: String, top: Folder, depth: Int) throws {
+    guard let entry = try status(of: name) else { return }
+    if entry.isFolder {
       let child = try folder(name)
-      for entry in try child.names() { try child.remove(entry, depth: depth - 1) }
+      guard depth > 0 else { return try move(name, to: top, as: "removing-\(UUID())") }
+      try child.removeAll(top: top, depth: depth - 1)
+    } else if entry.st_flags & Folder.lockFlags != 0 {
+      _ = try file(name, writing: false)
     }
-    guard unlinkat(descriptor, name, isFolder ? AT_REMOVEDIR : 0) == 0 else {
+    guard unlinkat(descriptor, name, entry.isFolder ? AT_REMOVEDIR : 0) == 0 else {
       throw failure(name)
     }
-  }
-
-  /// Sets every folder inside this one to 0700 and every file to 0600, down to `depth` levels of
-  /// folders. A symlink, a special file, a file with more than one link or a deeper folder is
-  /// refused before its mode changes.
-  func restrictModes(depth: Int = Folder.depthLimit) throws {
-    for name in try names() {
-      guard let status = try status(of: name) else { continue }
-      let type = status.st_mode & S_IFMT
-      guard type == S_IFDIR ? depth > 0 : type == S_IFREG && status.st_nlink == 1 else {
-        throw StoreError.unsupportedEntry(subpath(name))
-      }
-      let mode: mode_t = type == S_IFDIR ? 0o700 : 0o600
-      if status.st_mode & 0o7777 != mode { try setMode(of: name, to: mode) }
-      if type == S_IFDIR { try folder(name).restrictModes(depth: depth - 1) }
-    }
-  }
-
-  func setMode(of name: String, to mode: mode_t) throws {
-    guard fchmodat(descriptor, name, mode, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure(name) }
   }
 
   func subpath(_ name: String) -> String {
@@ -170,11 +219,57 @@ final class Folder {
     return Folder.failure(code, subpath(name))
   }
 
-  /// A symlink where the store expected a file or a folder, a file where it expected a folder, or
-  /// a folder where it expected a file, is an unsupported entry. Any other failure is the
-  /// system's error.
+  /// A link where the store expected a file or a folder, a file where it expected a folder, a
+  /// folder where it expected a file, or a socket, is an unsupported entry. Any other failure is
+  /// the system's error.
   static func failure(_ code: Int32, _ path: String) -> any Error {
-    if [ELOOP, ENOTDIR, EISDIR].contains(code) { return StoreError.unsupportedEntry(path) }
+    if [ELOOP, ENOTDIR, EISDIR, EOPNOTSUPP].contains(code) {
+      return StoreError.unsupportedEntry(path)
+    }
     return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
   }
+}
+
+extension stat {
+  var isFolder: Bool { st_mode & S_IFMT == S_IFDIR }
+  /// A regular file with one link, the only kind of file the store reads or writes.
+  var isPlain: Bool { st_mode & S_IFMT == S_IFREG && st_nlink == 1 }
+}
+
+/// Reads the open file `handle` from its start, 64 KiB at a time, and calls `body` with each line
+/// without its newline, or with nil for a line longer than `limit` bytes, which is skipped to its
+/// end. A last line without a newline still counts. The memory it uses stays under `limit` plus
+/// one chunk, whatever the size of the file.
+func readLines(_ handle: FileHandle, limit: Int, _ body: (Data?) throws -> Void) throws {
+  var chunk = [UInt8](repeating: 0, count: 65_536)
+  var line = Data()
+  var tooLong = false
+  var offset: off_t = 0
+  while true {
+    let count = chunk.withUnsafeMutableBytes {
+      pread(handle.fileDescriptor, $0.baseAddress, $0.count, offset)
+    }
+    if count < 0, errno == EINTR { continue }
+    guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    if count == 0 { break }
+    offset += off_t(count)
+    try chunk.withUnsafeBufferPointer { buffer in
+      let base = buffer.baseAddress!
+      var start = 0
+      while start < count {
+        let found = memchr(base + start, Int32(newline), count - start)
+        let end = found.map { UnsafeRawPointer(base).distance(to: $0) } ?? count
+        if !tooLong {
+          tooLong = line.count + end - start > limit
+          if tooLong { line = Data() } else { line.append(base + start, count: end - start) }
+        }
+        guard end < count else { break }
+        try body(tooLong ? nil : line)
+        line.removeAll(keepingCapacity: true)
+        tooLong = false
+        start = end + 1
+      }
+    }
+  }
+  if tooLong || !line.isEmpty { try body(tooLong ? nil : line) }
 }

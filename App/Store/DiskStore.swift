@@ -1,32 +1,36 @@
 import Core
 import Foundation
 
-/// Keeps the app's numeric logs, daily counts and captured contexts and answers under one root
-/// folder that belongs to the store alone.
+/// Keeps the app's record logs under one root folder that belongs to the store alone.
 ///
-/// The store holds the root open and locked for its whole life, so a second store on the same
-/// root, in this process or another, fails to open until the first is released. Each open marks
-/// the root excluded from Time Machine, refuses an entry it does not support anywhere under it,
-/// and sets every folder to 0700 and every file to 0600. The logs and counts are read and
-/// written inside folders the store opened itself, never through a symlink. Every method runs on
-/// the actor without suspending, so two calls from different tasks run one after the other and
-/// disk work stays off the main actor.
+/// The root is the folder the store opens at the path it is given. The store holds that folder
+/// open and locked until it is released, so a second store on it, in this process or another,
+/// fails with `rootInUse`, and a root moved away while the store runs stays the store's root
+/// until then. The logs live in a generation folder under the root, which `deleteAll` empties and
+/// renumbers. Every method runs on the actor without suspending, so two calls from different tasks
+/// run one after the other and disk work stays off the main actor.
 public actor DiskStore {
-  public nonisolated let root: URL
+  /// The longest line a log may hold, in bytes, not counting its newline. An append refuses a
+  /// longer record and a read skips a longer line as damaged.
+  static let lineLimit = 65_536
+  /// The most bytes the deletion marker may hold. A longer marker is not valid.
+  static let metadataLimit = 4_096
+  /// The name of the deletion marker, a file directly under the root that names the generation a
+  /// delete-all is removing.
+  static let marker = "deleting"
+  /// The greatest sequence number a generation's name can carry.
+  static let lastSequence: UInt64 = 9_999_999_999_999_999_999
+
   let boundary: DayBoundary
   /// The payload kinds the store holds, by kind name.
   let kinds: [String: Kind]
   /// The root folder, held open and locked until the store is released.
   let top: Folder
-  /// Record counts by kind for each day folder that has been counted since the store opened.
-  var counted: [String: [String: Int]] = [:]
-
-  var logs: URL { root.appending(path: "logs", directoryHint: .isDirectory) }
-  var captured: URL { root.appending(path: "captured", directoryHint: .isDirectory) }
-  /// Holds whole files and item folders until they are renamed into place, and folders that
-  /// delete-all is removing. The store empties it when it opens.
-  var staging: URL { root.appending(path: "staging", directoryHint: .isDirectory) }
-  var files: FileManager { .default }
+  /// The name of the current generation folder.
+  var generation: String
+  /// Whether the open found a folder that is not empty at the deletion marker's name. The store
+  /// leaves it as it is and never reads it, and the next `deleteAll` removes it.
+  public nonisolated let foundFolderAtMarker: Bool
 
   /// One payload kind: its type and a check that a log line reads back as one of its records.
   struct Kind: Sendable {
@@ -34,11 +38,10 @@ public actor DiskStore {
     let isReadable: @Sendable (Data) -> Bool
   }
 
-  /// Opens the store at `root`, a folder only the store uses, such as one inside the app's
-  /// Application Support folder. Days in the logs and counts end at midnight in `boundary`.
-  /// `kinds` lists every payload type the store holds. Their kind names must be distinct even
-  /// when case is ignored, and a log already on disk under another capitalization of a kind's
-  /// name stops the open with `duplicateKind`.
+  /// Opens the store at `root`, creating the folder and its missing parents. Days in the logs end
+  /// at midnight in `boundary`. `kinds` lists every payload type the store holds, and their kind
+  /// names must differ even when case is ignored. The kinds are checked before anything on disk
+  /// changes.
   public init(root: URL, boundary: DayBoundary, kinds: [any RecordPayload.Type]) async throws {
     var registry: [String: Kind] = [:]
     var folded = Set<String>()
@@ -52,16 +55,16 @@ public actor DiskStore {
     try FileManager.default.createDirectory(
       at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
     if mkdir(root.path, 0o700) != 0, errno != EEXIST { throw Folder.failure(errno, root.path) }
-    let top = try Folder.open(root.path, followingLink: false, label: "")
+    let top = try Folder.open(root.path)
     guard flock(top.descriptor, LOCK_EX | LOCK_NB) == 0 else {
       throw errno == EWOULDBLOCK ? StoreError.rootInUse : top.failure("")
     }
-    self.root = root
+    try top.settle()
+    try Self.excludeFromBackup(top)
     self.boundary = boundary
     self.kinds = registry
     self.top = top
-    try prepare()
-    try refuseRespelledKinds()
+    (generation, foundFolderAtMarker) = try Self.openGeneration(in: top)
   }
 
   private static func entry<Payload: RecordPayload>(_ type: Payload.Type) -> (String, Kind) {
@@ -71,93 +74,118 @@ public actor DiskStore {
     return (Payload.kind, Kind(type: ObjectIdentifier(type), isReadable: isReadable))
   }
 
-  /// Marks the root excluded from Time Machine, empties the staging folder, which also finishes a
-  /// delete-all that a crash interrupted, sets private modes on everything under the root and
-  /// creates missing folders. Staging holds only drafts, so whatever entry is at its path goes
-  /// first, before anything is checked, and a symlink there is removed without being followed.
-  /// Anywhere else under the root, an unsupported entry stops the open.
-  func prepare() throws {
-    var url = root
-    url.removeAllCachedResourceValues()
-    if try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
-      var values = URLResourceValues()
-      values.isExcludedFromBackup = true
-      try url.setResourceValues(values)
+  /// Marks the root excluded from Time Machine through its descriptor, with the same extended
+  /// attribute that `URLResourceValues.isExcludedFromBackup` sets.
+  static func excludeFromBackup(_ top: Folder) throws {
+    let value = try PropertyListSerialization.data(
+      fromPropertyList: "com.apple.backupd", format: .binary, options: 0)
+    let name = "com.apple.metadata:com_apple_backup_excludeItem"
+    let set = value.withUnsafeBytes {
+      fsetxattr(top.descriptor, name, $0.baseAddress, $0.count, 0, 0)
     }
-    try top.remove("staging")
-    guard fchmod(top.descriptor, 0o700) == 0 else { throw top.failure("") }
-    try top.restrictModes()
-    for name in ["logs", "captured", "staging"] { _ = try layout(name) }
+    guard set == 0 else { throw top.failure("") }
   }
 
-  /// One of the store's folders directly under the root, created if it is missing. `staging`
-  /// holds whole files and item folders until they are renamed into place.
-  func layout(_ name: String) throws -> Folder {
-    try top.folder(name, create: true)
-  }
-
-  /// The type's kind name, if the store was opened with that type.
-  func registered<Payload: RecordPayload>(_ type: Payload.Type) throws -> String {
-    guard kinds[Payload.kind]?.type == ObjectIdentifier(type) else {
-      throw StoreError.unknownKind(Payload.kind)
-    }
-    return Payload.kind
-  }
-
-  /// Copies the logs, the counts and the captured items into `destination`, a folder that must
-  /// not exist yet, in the store's own layout. A destination whose path, with symlinks resolved,
-  /// starts with the root's path is refused. If the copy fails, it tries to remove the partial
-  /// copy.
-  public func export(to destination: URL) throws {
-    let store = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-    guard !destination.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(store) else {
-      throw StoreError.destinationInsideStore
-    }
-    try files.createDirectory(
-      at: destination, withIntermediateDirectories: false,
-      attributes: [.posixPermissions: 0o700])
-    do {
-      for folder in [logs, captured] {
-        try files.copyItem(at: folder, to: destination.appending(path: folder.lastPathComponent))
+  /// Finds the current generation, settles a deletion marker and makes the first generation if
+  /// there is none. The current generation is the folder whose name has the greatest sequence
+  /// number, and of two with the same number, the one whose whole name sorts last. A marker that
+  /// names it finishes the deletion. Anything else at the marker's name loses that name, except a
+  /// folder that is not empty, which stays and is reported. Every other entry under the root is
+  /// left as it is and never read or written.
+  static func openGeneration(in top: Folder) throws -> (String, Bool) {
+    var current: String?
+    var marked = false
+    try top.forEachName { name in
+      if name == marker {
+        marked = true
+      } else if isGeneration(name), current.map({ name > $0 }) ?? true,
+        try top.status(of: name)?.isFolder == true
+      {
+        current = name
       }
-    } catch {
-      try? files.removeItem(at: destination)
-      throw error
     }
+    var folderAtMarker = false
+    if marked {
+      if var named = current, try readMarker(top) == named {
+        try finishDeletion(of: &named, in: top)
+        current = named
+      } else if try top.status(of: marker)?.isFolder == false {
+        try top.unlink(marker)
+      } else {
+        folderAtMarker = unlinkat(top.descriptor, marker, AT_REMOVEDIR) != 0
+      }
+    }
+    if let current { return (current, folderAtMarker) }
+    let first = generationName(sequence: 1)
+    guard mkdirat(top.descriptor, first, 0o700) == 0 else { throw top.failure(first) }
+    return (first, folderAtMarker)
   }
 
-  /// Deletes the logs, the counts and the captured items, and leaves empty folders so the store
-  /// works again. Each folder is first renamed into the staging folder, which every open empties,
-  /// so a folder renamed before a crash is removed on the next open. A folder not yet renamed
-  /// survives the crash. The root and its backup exclusion stay.
+  /// The generation the marker names, or nil when the marker is not a regular file with one link
+  /// holding a single line within `metadataLimit`.
+  static func readMarker(_ top: Folder) throws -> String? {
+    let handle: FileHandle?
+    do {
+      handle = try top.file(marker, writing: false)
+    } catch StoreError.unsupportedEntry {
+      return nil
+    }
+    guard let handle, try handle.seekToEnd() <= UInt64(metadataLimit) else { return nil }
+    var lines: [Data?] = []
+    try readLines(handle, limit: metadataLimit) { if lines.count < 2 { lines.append($0) } }
+    guard lines.count == 1, let line = lines[0] else { return nil }
+    return String(decoding: line, as: UTF8.self)
+  }
+
+  /// Deletes every record, and everything else under the root, and leaves an empty generation so
+  /// the store works again. The root, its lock and its backup exclusion stay.
+  ///
+  /// It first removes every entry under the root but the current generation, without following a
+  /// link. It then publishes the marker, which names the current generation, empties that
+  /// generation, renames it to the next sequence number and removes the marker. If the app stops
+  /// after the marker is published, the next open finishes the deletion.
   public func deleteAll() throws {
-    counted = [:]
-    for folder in [logs, captured] {
-      try files.moveItem(at: folder, to: staging.appending(path: UUID().uuidString))
+    var strayError: (any Error)?
+    do {
+      try top.removeAll(except: generation, top: top)
+    } catch {
+      strayError = error
     }
-    try files.removeItem(at: staging)
-    try prepare()
+    try top.hook?("removed the rest")
+    let draft = Self.marker + ".draft"
+    try top.append(Data((generation + "\n").utf8), to: draft)
+    try top.move(draft, to: top, as: Self.marker)
+    try top.hook?("published the marker")
+    try Self.finishDeletion(of: &generation, in: top)
+    if let strayError { throw strayError }
   }
 
-  func makeFolder(_ url: URL) throws {
-    try files.createDirectory(
-      at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+  /// Empties the generation `name`, renames it to the next sequence number and removes the
+  /// marker. `name` holds the new name from the moment of the rename.
+  static func finishDeletion(of name: inout String, in top: Folder) throws {
+    let generation = try top.folder(name)
+    try generation.removeAll(top: generation)
+    try top.hook?("emptied the generation")
+    let sequence = min(UInt64(name.prefix(19)) ?? lastSequence, lastSequence - 1) + 1
+    let next = generationName(sequence: sequence)
+    try top.move(name, to: top, as: next)
+    name = next
+    try top.hook?("renumbered the generation")
+    try top.unlink(marker)
   }
 
-  /// Creates a file that does not exist yet, readable by the user only, and writes it through its
-  /// own descriptor, so no temporary file is made anywhere else.
-  func makeFile(_ url: URL, contents: Data) throws {
-    let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-    defer { try? handle.close() }
-    try handle.write(contentsOf: contents)
+  /// A generation's name: a sequence number of 19 digits, a hyphen and 19 random digits.
+  static func isGeneration(_ name: String) -> Bool {
+    name.wholeMatch(of: /[0-9]{19}-[0-9]{19}/) != nil
   }
 
-  func readFile(_ url: URL) throws -> Data {
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
-    return try handle.readToEnd() ?? Data()
+  static func generationName(sequence: UInt64) -> String {
+    String(format: "%019llu-%019llu", sequence, UInt64.random(in: 0...lastSequence))
+  }
+
+  /// Sets the hook that every folder the store opens calls, for tests.
+  func setHook(_ hook: @escaping @Sendable (String) throws -> Void) {
+    top.hook = hook
   }
 }
 
@@ -175,16 +203,15 @@ public enum UnreadCause: Hashable, Sendable {
   case olderSchema
   /// It holds a record of another kind.
   case otherKind
-  /// It is torn, blank or does not parse, for example because the app was killed while writing.
+  /// It is torn, blank, too long or does not parse, for example because the app was killed while
+  /// writing, or it is an entry the store cannot use.
   case damaged
 }
 
 public enum StoreError: Error, Equatable {
-  /// A kind or an item identifier that cannot be used as a file name.
+  /// A kind that cannot be used as a file name.
   case badName(String)
-  /// Two kinds whose names differ only in case, the same kind twice, or a log on disk whose name
-  /// differs from a kind's only in case. It carries the clashing spelling, which is the later one
-  /// in the list or the one on disk.
+  /// Two kinds whose names differ only in case, or the same kind twice. It carries the later one.
   case duplicateKind(String)
   /// A payload type the store was not opened with.
   case unknownKind(String)
@@ -192,20 +219,21 @@ public enum StoreError: Error, Equatable {
   case notCurrentSchema(Int)
   /// A record whose encoding does not read back as a record of its kind.
   case unreadableRecord(String)
-  case itemExists(String)
-  case destinationInsideStore
+  /// A record whose encoding is longer than `DiskStore.lineLimit`.
+  case recordTooLong(String)
   /// Another store holds the root open.
   case rootInUse
-  /// A symlink, a special file, a file with more than one link, a file where a folder belongs, or
-  /// a folder too deep for any walk the store makes, at this path under the root. The store never
-  /// follows, reads or changes one.
+  /// A link, a special file, a file with more than one link, a file where a folder belongs or a
+  /// folder where a file belongs, at this path under the root. The store never follows, writes
+  /// or changes one.
   case unsupportedEntry(String)
 }
 
-/// Kinds and item identifiers become file names, so a name must start with a letter or a digit
-/// and hold only letters, digits, dots, hyphens and underscores. `created.json` is taken.
+/// Kinds become file names, so a kind must start with a letter or a digit and hold only letters,
+/// digits, dots, hyphens and underscores, up to 128 characters.
 func checkedName(_ name: String) throws -> String {
-  guard name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]{0,127}/) != nil, name != "created.json"
-  else { throw StoreError.badName(name) }
+  guard name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]{0,127}/) != nil else {
+    throw StoreError.badName(name)
+  }
   return name
 }

@@ -6,12 +6,6 @@ public struct Day: Codable, Hashable, Sendable {
   public var year: Int
   public var month: Int
   public var day: Int
-
-  public init(year: Int, month: Int, day: Int) {
-    self.year = year
-    self.month = month
-    self.day = day
-  }
 }
 
 /// Where one day ends and the next begins: midnight in a time zone.
@@ -41,11 +35,6 @@ public struct DailyCounts: RecordPayload, Codable {
   public var captureSeconds: [CaptureStream: Double] = [:]
   /// Records written that day, by payload kind.
   public var records: [String: Int] = [:]
-
-  /// A day with nothing counted yet.
-  public init(day: Day) {
-    self.day = day
-  }
 }
 
 extension [Day: DailyCounts] {
