@@ -87,15 +87,23 @@ final class Folder {
     try file(name, O_RDONLY).readToEnd() ?? Data()
   }
 
+  /// The bytes of the plain file `name`, or nil when there is no entry of that name.
+  func readIfPresent(_ name: String) throws -> Data? {
+    do {
+      return try read(name)
+    } catch let error as POSIXError where error.code == .ENOENT {
+      return nil
+    }
+  }
+
   /// Creates the file `name` at 0600. It must not exist yet.
   func create(_ name: String, contents: Data) throws {
     try file(name, O_WRONLY | O_CREAT | O_EXCL).write(contentsOf: contents)
   }
 
   /// Appends `line` to the file `name` in one write. If the file ends in a torn line, a newline
-  /// goes first, so the new line starts on its own and the torn bytes stay as they are. Returns
-  /// true when it added that newline.
-  func append(_ line: Data, to name: String) throws -> Bool {
+  /// goes first, so the new line starts on its own and the torn bytes stay as they are.
+  func append(_ line: Data, to name: String) throws {
     let handle = try file(name, O_RDWR | O_APPEND | O_CREAT)
     let size = try handle.seekToEnd()
     var bytes = line
@@ -104,7 +112,6 @@ final class Folder {
       if try handle.read(upToCount: 1) != Data([newline]) { bytes.insert(newline, at: 0) }
     }
     try handle.write(contentsOf: bytes)
-    return bytes.count > line.count
   }
 
   /// Renames the entry `name` to `newName` in `target`. With `replacing` unset, an existing
@@ -163,10 +170,11 @@ final class Folder {
     return Folder.failure(code, subpath(name))
   }
 
-  /// A symlink where the store expected a file or a folder, or a file where it expected a folder,
-  /// is an unsupported entry. Any other failure is the system's error.
+  /// A symlink where the store expected a file or a folder, a file where it expected a folder, or
+  /// a folder where it expected a file, is an unsupported entry. Any other failure is the
+  /// system's error.
   static func failure(_ code: Int32, _ path: String) -> any Error {
-    if code == ELOOP || code == ENOTDIR { return StoreError.unsupportedEntry(path) }
+    if [ELOOP, ENOTDIR, EISDIR].contains(code) { return StoreError.unsupportedEntry(path) }
     return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
   }
 }

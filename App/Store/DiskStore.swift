@@ -18,6 +18,8 @@ public actor DiskStore {
   let kinds: [String: Kind]
   /// The root folder, held open and locked until the store is released.
   let top: Folder
+  /// Record counts by kind for each day folder that has been counted since the store opened.
+  var counted: [String: [String: Int]] = [:]
 
   var logs: URL { root.appending(path: "logs", directoryHint: .isDirectory) }
   var captured: URL { root.appending(path: "captured", directoryHint: .isDirectory) }
@@ -127,6 +129,7 @@ public actor DiskStore {
   /// so a folder renamed before a crash is removed on the next open. A folder not yet renamed
   /// survives the crash. The root and its backup exclusion stay.
   public func deleteAll() throws {
+    counted = [:]
     for folder in [logs, captured] {
       try files.moveItem(at: folder, to: staging.appending(path: UUID().uuidString))
     }
