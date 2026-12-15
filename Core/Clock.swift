@@ -30,7 +30,7 @@ public struct RecordTime: Codable, Hashable, Sendable {
   public let wallMilliseconds: Int64
 
   /// The wall-clock range a record can hold: Foundation's distant past, in year 1, to its distant
-  /// future, in year 4001. Inside it a `Date` holds every whole millisecond exactly.
+  /// future, in year 4001. Inside it every whole millisecond reads back from a `Date` unchanged.
   public static let supportedDates = Date.distantPast...Date.distantFuture
 
   /// Milliseconds from 1970 to Foundation's reference date, the start of 2001.
