@@ -17,7 +17,7 @@ This is the reference for what the app captures, writes to disk and sends to a m
 
 The permission screen reads the status of Camera, Screen Recording, Accessibility and Input Monitoring. A status read never makes macOS ask. macOS asks only when the user presses a button on the screen.
 
-A capability test shows that a granted permission works, and runs only when the user presses Test. Each test keeps one fact, whether the capability worked, with a reason and an error code when it did not. Nothing else from the test is kept.
+A capability test shows that a granted permission works, and runs only when the user presses Test or during a `verify` run. Each test keeps one fact, whether the capability worked, with a reason and an error code when it did not. Nothing else from the test is kept.
 
 - Camera: the test waits for one frame from the default camera. Frames are dropped as they arrive.
 - Screen Recording: the test waits for one frame of the built-in display, or of the main display on a Mac without one, through an include-list filter as in rule 6. The test builds its filter once from a snapshot of running apps. Only those that are not excluded and are not this app enter the filter, and apps launched after that snapshot are absent from its frames. Frames are dropped as they arrive.
@@ -26,12 +26,14 @@ A capability test shows that a granted permission works, and runs only when the 
 
 A test starts only if a status read just before the start says granted, because using a capability without the permission can make macOS ask. The Accessibility test reads the status again before each read. While the permission screen is open it reads every status once a second, and when one of those reads finds that a running test's permission is no longer granted, the test stops and reports not tested, also after the capability worked, while its session stops, and after it has stopped but before the screen shows the result. A test reports its result when its session's stop returns or 3 seconds after the stop began, whichever comes first. At the deadline it reports that the capability did not stop in time, or not tested after such a read. A start still under way can finish after that, and the session then tries to stop the camera or the stream it started. A screen stop is attempted once. Its error is reported unless revocation, the deadline or the stream stopping on its own takes precedence.
 
+The `verify` mode reads the four states in a fresh app process, runs the test of each granted capability, writes the evidence file and quits. Its screen lock step runs no test. It reads the session's lock key every 100 ms while the person locks the screen and keeps only the check's result, which says whether the key read as unlocked and then as locked.
+
 ## What the app writes to disk
 
 1. Settings and calibration.
 2. Numeric logs: gaze error, signals, firings, episodes, help-wanted labels (hotkey timestamps and switches to listed assistant apps), comparison runs (arm IDs, rankings, token counts, latency and cost), live offer outcomes, capture gaps, marks and daily counts. These hold numbers, timestamps, bundle IDs, and signal, detector, rule, arm and provider identifiers, and may include click positions and gaze estimates.
 3. Captured contexts and answers: full screenshots, crops, typed questions and model answers. Crops are also saved for queued signals and shadow episodes, without a question being asked, so they can be reviewed. All of these live under the app's Application Support folder, are excluded from Time Machine, are deleted after 14 days, and can be exported or deleted at once from the menu.
-4. Verification evidence: OS and build identifiers, permission states, capability results and contacted hostnames.
+4. Verification evidence: a random run identifier, OS and build identifiers, permission states, capability results and contacted hostnames. The screen lock check's result counts as a capability result. Hosts are numeric addresses with a port, as `lsof` reports them. `scripts/verify.sh` keeps the evidence under `.local/verify/`, which git ignores, and the app's verify modes refuse to write or read evidence anywhere else.
 
 ## When the app calls a model
 
@@ -58,7 +60,7 @@ Nothing else is sent. Camera frames, raw gaze estimates, cursor paths, numeric l
 
 - CI fails if a networking symbol appears in `Core` or `App`. The check reads the source and each target's built binary, because `URLSession` needs no special import. `scripts/check-privacy.sh` runs this check today.
 - CI fails if an image, a video or a recorded input stream is committed outside the synthetic fixtures folder (`Fixtures/`) and the app's asset catalog (`App/Assets.xcassets/`). Fixtures are synthetic. `scripts/check-privacy.sh` runs this check today.
-- The `verify` run records every host the app contacts. Until a provider exists it fails on any host. After that it fails on any host outside the provider's. This arrives with the app shell pull request.
+- The `verify` run records every host the app contacts. Until a provider exists it fails on any host. After that it fails on any host outside the provider's. `scripts/verify.sh` runs this check on a real run, and `docs/decisions.md` says what it can miss. CI runs the script in fixture mode, which checks the script and the evaluation but not the real capabilities.
 - Replay tests will feed synthetic secrets through the capture gate and the filter rules and check that nothing reaches the buffer or the logs. They arrive with the first input source and the screen filter, because nothing records yet. Today the gate's unit tests check its decision for each stop.
 
 `docs/decisions.md` lists what these checks cannot see. CI also runs `scripts/check-privacy.sh --self-test`, which plants one violation of each kind in a temporary folder and fails if the checks miss it.

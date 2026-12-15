@@ -38,6 +38,16 @@ Without extra setup the app is ad-hoc signed. That is enough to build and run, b
 
 macOS records the app's designated requirement with each grant, and a grant survives a rebuild when the new build satisfies that requirement. Apple's [TN3127: Inside Code Signing: Requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explains this. An ad-hoc signature's requirement is tied to that build. A fixed signing identity and an unchanged bundle identifier are the simple way to keep the requirement satisfied, because the requirement Xcode writes checks who signed the build and its code signing identifier, which here is the bundle identifier.
 
+## Verify
+
+`scripts/verify.sh` starts the built app through `open` in its verify mode. The app reads the four permissions in a fresh process, tests each granted capability and writes an evidence file under `.local/verify/`. The script watches the app's internet sockets while it runs, and any socket fails the run. It exits with 0 on a pass, 1 on a fail, 2 when it cannot run and 3 when the result is inconclusive.
+
+- `scripts/verify.sh` runs once and expects all four permissions to be granted and working. Add `--no-camera` on a Mac without a camera.
+- `scripts/verify.sh --scenario` walks through the hardware steps of the section 0 pass check and says what to change in System Settings before each one.
+- `scripts/verify.sh --fixture` runs every step with fake capabilities. It then checks that a broken run fails, that a run without evidence cannot be judged, and that replayed evidence and paths outside `.local/verify/` are refused. It asks macOS for nothing and uses neither the camera nor screen capture. CI runs it.
+
+Sign with a fixed identity before a real run, or macOS forgets the grants at every rebuild.
+
 ## Layout
 
 - `Core`: pure Swift logic with no camera, screen, disk or network access.

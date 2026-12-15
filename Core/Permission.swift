@@ -81,6 +81,9 @@ public struct CapabilityResult: Codable, Equatable, Sendable {
     /// The session did not stop within `CapabilityTest.stopDeadline`. It still stops once the
     /// system call it waits for returns.
     case didNotStop
+    /// macOS answered with a value that does not match what the person set up, such as a lock
+    /// key that read as locked before the person locked the screen.
+    case unexpectedReading
   }
 
   public let outcome: Outcome

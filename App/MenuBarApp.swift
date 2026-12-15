@@ -2,12 +2,8 @@ import AppKit
 import SwiftUI
 
 /// A menu-bar item with the permission screen and Quit. The app has no Dock icon.
-@main
 struct MenuBarApp: App {
-  @State private var permissions = PermissionModel(capabilities: [
-    CameraCapability(), ScreenCapability(), AccessibilityCapability(),
-    InputMonitoringCapability(),
-  ])
+  @State private var permissions = PermissionModel(capabilities: systemCapabilities())
 
   var body: some Scene {
     MenuBarExtra(appName, systemImage: "eye") { MenuContent() }

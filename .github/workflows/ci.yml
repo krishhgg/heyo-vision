@@ -41,3 +41,5 @@ jobs:
         run: scripts/check-privacy.sh --products build/Build/Products/Debug
       - name: Privacy check self-test
         run: scripts/check-privacy.sh --self-test
+      - name: Verify in fixture mode
+        run: scripts/verify.sh --fixture
