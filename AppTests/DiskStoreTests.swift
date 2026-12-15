@@ -950,6 +950,22 @@ struct DiskStoreTests {
     }
   }
 
+  @Test func refusesALogSpelledWithOtherCapitalization() async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in try await store.append(probe(1, at: try noon())) }
+      await #expect(throws: StoreError.duplicateKind("probe")) {
+        try await open(root, kinds: [CaptureGap.self, CapitalProbe.self])
+      }
+      try await reopening(root) { store in
+        let read = try await store.records(Probe.self)
+        #expect(read.value.map(\.payload) == [Probe(value: 1)])
+      }
+      let names = try fileManager.contentsOfDirectory(
+        atPath: root.appending(path: "logs/2026-12-15").path)
+      #expect(names == ["probe.jsonl"])
+    }
+  }
+
   @Test func countsAKindAgainWhenItsDecoderChanges() async throws {
     try await withRoot { root in
       try await reopening(root) { store in

@@ -181,6 +181,21 @@ extension DiskStore {
     }
   }
 
+  /// Refuses a log whose name matches a registered kind only when case is ignored. A volume that
+  /// ignores case would give both spellings one file, so a kind keeps its spelling for good.
+  func refuseRespelledKinds() throws {
+    let spellings = Dictionary(uniqueKeysWithValues: kinds.keys.map { ($0.lowercased(), $0) })
+    let logs = try layout("logs")
+    for (_, name) in try days(in: logs).value {
+      for file in try logs.folder(name).names() where file.hasSuffix(".jsonl") {
+        let kind = String(file.dropLast(".jsonl".count))
+        if let registered = spellings[kind.lowercased()], registered != kind {
+          throw StoreError.duplicateKind(kind)
+        }
+      }
+    }
+  }
+
   /// The name of the folder for the local day that holds `date`, such as `2026-12-15`.
   func dayName(_ date: Date) -> String {
     Self.name(of: boundary.day(containing: date))

@@ -37,7 +37,8 @@ public actor DiskStore {
   /// Opens the store at `root`, a folder only the store uses, such as one inside the app's
   /// Application Support folder. Days in the logs and counts end at midnight in `boundary`.
   /// `kinds` lists every payload type the store holds. Their kind names must be distinct even
-  /// when case is ignored.
+  /// when case is ignored, and a log already on disk under another capitalization of a kind's
+  /// name stops the open with `duplicateKind`.
   public init(root: URL, boundary: DayBoundary, kinds: [any RecordPayload.Type]) async throws {
     var registry: [String: Kind] = [:]
     var folded = Set<String>()
@@ -60,6 +61,7 @@ public actor DiskStore {
     self.kinds = registry
     self.top = top
     try prepare()
+    try refuseRespelledKinds()
   }
 
   private static func entry<Payload: RecordPayload>(_ type: Payload.Type) -> (String, Kind) {
@@ -180,7 +182,9 @@ public enum UnreadCause: Hashable, Sendable {
 public enum StoreError: Error, Equatable {
   /// A kind or an item identifier that cannot be used as a file name.
   case badName(String)
-  /// Two kinds whose names differ only in case, or the same kind twice.
+  /// Two kinds whose names differ only in case, the same kind twice, or a log on disk whose name
+  /// differs from a kind's only in case. It carries the clashing spelling, which is the later one
+  /// in the list or the one on disk.
   case duplicateKind(String)
   /// A payload type the store was not opened with.
   case unknownKind(String)
