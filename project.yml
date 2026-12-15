@@ -73,7 +73,7 @@ targets:
   AppTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [App/Store, App/Capability.swift, AppTests]
+    sources: [App/Store, App/Capability.swift, App/PermissionModel.swift, AppTests]
     dependencies:
       - target: Core
     settings:

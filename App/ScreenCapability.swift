@@ -83,7 +83,8 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
   /// Stops a running stream, or waits for a start under way, which stops its own stream and
   /// returns the stop's result. It waits for nothing while setup has not reached `startCapture`,
   /// because the stream can then no longer start. A stream that never started, or that stopped on
-  /// its own, is not stopped, so no stop error reaches the test.
+  /// its own, is not stopped, so no stop error reaches the test. A stop that fails is reported and
+  /// not tried again.
   func stop() async -> SessionStop {
     switch lock.withLock({ (lifecycle.stop(), stream, startup) }) {
     case (.stopNow, let stream?, _): await end(stream)

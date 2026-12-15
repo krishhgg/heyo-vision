@@ -55,7 +55,8 @@ extension Capability {
 }
 
 /// Runs `work` in a task of its own and hands its value to the waiter, or nil once a deadline has
-/// passed. Work still running then goes on, and its value is dropped.
+/// passed. Work still running then goes on, and its value is dropped. Work that finishes after the
+/// deadline gives nil as well, also when the timer that marks the deadline fires late.
 private final class Deadline<Value: Sendable>: Sendable {
   private let waiter = Mutex<CheckedContinuation<Value?, Never>?>(nil)
 
@@ -63,9 +64,14 @@ private final class Deadline<Value: Sendable>: Sendable {
     within seconds: Double, of work: @escaping @Sendable () async -> Value
   ) async -> Value? {
     let deadline = Deadline()
+    let clock = ContinuousClock()
+    let limit = clock.now.advanced(by: .seconds(seconds))
     return await withCheckedContinuation { continuation in
       deadline.waiter.withLock { $0 = continuation }
-      Task { deadline.end(await work()) }
+      Task {
+        let value = await work()
+        deadline.end(clock.now <= limit ? value : nil)
+      }
       DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { deadline.end(nil) }
     }
   }

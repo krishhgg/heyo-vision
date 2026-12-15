@@ -27,7 +27,7 @@ struct CameraCapability: Capability {
 }
 
 /// Owns one capture session. Every use of it runs on `queue`. A stop is recorded in `lifecycle` at
-/// once, so a setup still on the queue never starts the camera after it.
+/// once, so a setup that has not reached `startRunning` never starts the camera after it.
 private final class CameraSession: NSObject, CapabilitySession,
   AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable
 {
@@ -74,7 +74,8 @@ private final class CameraSession: NSObject, CapabilitySession,
 
   /// Returns at once while setup has not reached `startRunning`, because the camera can then no
   /// longer start. Otherwise it returns after the queued cleanup, which follows a start under way,
-  /// so the camera cannot come on after the test reports its result.
+  /// so the camera is off when this returns. A test whose stop deadline passes first reports
+  /// before that, and a start under way can then still turn the camera on until the cleanup runs.
   func stop() async -> SessionStop {
     let stop = lifecycle.withLock { $0.stop() }
     guard stop != .nothingToStop else { return .stopped }

@@ -1,4 +1,5 @@
 import Core
+import Darwin
 import Synchronization
 import Testing
 
@@ -6,10 +7,11 @@ import Testing
 /// hang in its stop or fail to stop. It never touches the system.
 private struct FakeCapability: Capability {
   let permission = Permission.camera
+  var state: @Sendable () -> PermissionState = { .granted }
   var onStart: @Sendable (@escaping @Sendable (CapabilityEvent) -> Void) -> Void = { _ in }
   var onStop: @Sendable () async -> SessionStop = { .stopped }
 
-  func status() -> PermissionState { .granted }
+  func status() -> PermissionState { state() }
   @MainActor func ask(current: PermissionState) {}
 
   func start(_ report: @escaping @Sendable (CapabilityEvent) -> Void) -> any CapabilitySession {
@@ -130,4 +132,36 @@ struct CapabilityTests {
     let result = await fake.test()
     #expect(result == .failed(.systemError, code: -3808))
   }
+
+  // The capability works and its session stops, and the permission is then revoked before the
+  // model shows the result. The main actor is held from the stop to the refresh, so the model
+  // cannot show the result first.
+  @MainActor @Test(.timeLimit(.minutes(1)))
+  func aRevocationSeenBeforeTheResultIsShownEndsTheTestAsNotTested() async {
+    let granted = Mutex(true)
+    let stopping = Signal()
+    let release = Signal()
+    let fake = FakeCapability(
+      state: { granted.withLock { $0 } ? .granted : .denied },
+      onStart: { $0(.delivered) },
+      onStop: {
+        stopping.fire()
+        await release.wait()
+        return .stopped
+      })
+    let model = PermissionModel(capabilities: [fake])
+    let run = Task { await model.test(fake) }
+    await stopping.wait()
+    release.fire()
+    holdTheMainActor()
+    granted.withLock { $0 = false }
+    model.refresh()
+    await run.value
+    #expect(model.results[.camera] == .notTested)
+    #expect(model.states[.camera] == .denied)
+  }
 }
+
+/// Blocks the calling thread long enough for a test's task to finish what it can off the main
+/// actor.
+private func holdTheMainActor() { usleep(200_000) }
