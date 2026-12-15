@@ -7,6 +7,7 @@ func clearConditions() -> CaptureConditions {
   CaptureConditions(
     frontmostApp: .known("com.example.editor"), secureInput: .known(false),
     focusedElement: .known(FocusedElement(role: "AXTextArea", subrole: nil)),
+    screenLocked: .known(false),
     streams: Dictionary(uniqueKeysWithValues: CaptureStream.allCases.map { ($0, .available) }))
 }
 
@@ -38,7 +39,7 @@ struct CaptureGateTests {
     (conditions { $0.focusedElement = .known(passwordField) }, .secureTextField),
     (conditions { $0.paused = true }, .userPaused),
     (conditions { $0.asleep = true }, .sleep),
-    (conditions { $0.screenLocked = true }, .screenLocked),
+    (conditions { $0.screenLocked = .known(true) }, .screenLocked),
   ])
   func sharedStopsStopEveryStream(_ conditions: CaptureConditions, reason: CaptureGap.Reason) {
     let decision = CaptureGate.decide(conditions)
@@ -48,11 +49,18 @@ struct CaptureGateTests {
 
   @Test(arguments: [
     (conditions { $0.frontmostApp = .unreadable }, CaptureGap.Reason.captureFault),
+    (conditions { $0.frontmostApp = .known("") }, .captureFault),
+    (conditions { $0.frontmostApp = .known(" \t\n") }, .captureFault),
     (conditions { $0.frontmostApp = .permissionMissing }, .permissionMissing),
+    (conditions { $0.frontmostApp = .unconfirmed }, .unconfirmed),
     (conditions { $0.secureInput = .unreadable }, .captureFault),
+    (conditions { $0.secureInput = .unconfirmed }, .unconfirmed),
     (conditions { $0.focusedElement = .permissionMissing }, .permissionMissing),
     (conditions { $0.focusedElement = .unreadable }, .captureFault),
-    (CaptureConditions(), .captureFault),
+    (conditions { $0.focusedElement = .unconfirmed }, .unconfirmed),
+    (conditions { $0.screenLocked = .unreadable }, .captureFault),
+    (conditions { $0.screenLocked = .unconfirmed }, .unconfirmed),
+    (CaptureConditions(), .unconfirmed),
   ])
   func anUnreadConditionStopsEveryStream(_ conditions: CaptureConditions, reason: CaptureGap.Reason)
   {
@@ -78,18 +86,17 @@ struct CaptureGateTests {
     #expect(decision.allows(.focusedElement))
   }
 
-  @Test func aStreamWithNoAvailabilityStops() {
+  @Test func aStreamWithNoAvailabilityStopsAsUnconfirmed() {
     let decision = CaptureGate.decide(conditions { $0.streams[.screen] = nil })
-    #expect(decision.stops == [.screen: .captureFault])
+    #expect(decision.stops == [.screen: .unconfirmed])
   }
 
   @Test(arguments: [
     (FocusedElement(role: "AXTextField", subrole: "AXSecureTextField"), true),
-    (FocusedElement(role: nil, subrole: "AXSecureTextField"), true),
+    (FocusedElement(role: "AXGroup", subrole: "AXSecureTextField"), true),
     (FocusedElement(role: "AXSecureTextField", subrole: nil), true),
     (FocusedElement(role: "AXTextField", subrole: nil), false),
     (FocusedElement(role: "AXTextField", subrole: "AXSearchField"), false),
-    (FocusedElement(role: nil, subrole: nil), false),
   ])
   func findsASecureTextFieldByRoleAndSubrole(_ element: FocusedElement, secure: Bool) {
     let decision = CaptureGate.decide(conditions { $0.focusedElement = .known(element) })
@@ -101,7 +108,7 @@ struct CaptureGateTests {
     var current = conditions {
       $0.paused = true
       $0.asleep = true
-      $0.screenLocked = true
+      $0.screenLocked = .known(true)
       $0.frontmostApp = .known("com.apple.keychainaccess")
       $0.focusedElement = .known(passwordField)
       $0.secureInput = .known(true)
@@ -110,12 +117,13 @@ struct CaptureGateTests {
     let steps: [(CaptureGap.Reason?, (inout CaptureConditions) -> Void)] = [
       (.userPaused, { $0.paused = false }),
       (.sleep, { $0.asleep = false }),
-      (.screenLocked, { $0.screenLocked = false }),
+      (.screenLocked, { $0.screenLocked = .unconfirmed }),
       (.excludedApp, { $0.frontmostApp = .known("com.example.editor") }),
       (.secureTextField, { $0.focusedElement = .permissionMissing }),
       (.secureInput, { $0.secureInput = .unreadable }),
       (.permissionMissing, { $0.focusedElement = .known(nil) }),
       (.captureFault, { $0.secureInput = .known(false) }),
+      (.unconfirmed, { $0.screenLocked = .known(false) }),
       (nil, { _ in }),
     ]
     for (expected, removeIt) in steps {
@@ -140,6 +148,15 @@ struct CaptureGateTests {
     #expect(CaptureGate.decide(secureField).shared == .secureTextField)
   }
 
+  // A read that failed is a fault, which outranks a reading that is only out of date.
+  @Test func aFailedReadOutranksAMissingOne() {
+    let both = conditions {
+      $0.focusedElement = .unconfirmed
+      $0.screenLocked = .unreadable
+    }
+    #expect(CaptureGate.decide(both).shared == .captureFault)
+  }
+
   @Test func aUserExclusionStopsEveryStream() {
     let decision = CaptureGate.decide(
       conditions {
@@ -147,6 +164,50 @@ struct CaptureGateTests {
         $0.exclusions = ExclusionList(adding: ["com.example.vault"])
       })
     #expect(decision.stops == everyStream(.excludedApp))
+  }
+}
+
+struct FocusedElementReadingTests {
+  @Test func aRoleWithAnAbsentSubroleIsKnown() {
+    let reading = FocusedElement.reading(role: .string("AXTextField"), subrole: .absent)
+    #expect(reading == .known(FocusedElement(role: "AXTextField", subrole: nil)))
+  }
+
+  @Test func aRoleAndASubroleAreKnown() {
+    let reading = FocusedElement.reading(
+      role: .string("AXTextField"), subrole: .string("AXSecureTextField"))
+    #expect(reading == .known(passwordField))
+    #expect(
+      CaptureGate.decide(conditions { $0.focusedElement = reading }).shared == .secureTextField)
+  }
+
+  // Every element has a role, so a missing, blank or wrongly typed one is malformed. So is a
+  // subrole that is present but not a usable string.
+  @Test(arguments: [
+    (AttributeRead.absent, AttributeRead.absent),
+    (.absent, .string("AXSecureTextField")),
+    (.notAString, .absent),
+    (.string(""), .absent),
+    (.string("  \n"), .absent),
+    (.failed, .absent),
+    (.string("AXTextField"), .notAString),
+    (.string("AXTextField"), .string("")),
+    (.string("AXTextField"), .string(" ")),
+    (.string("AXTextField"), .failed),
+  ])
+  func aMalformedReadingIsAFault(role: AttributeRead, subrole: AttributeRead) {
+    let reading = FocusedElement.reading(role: role, subrole: subrole)
+    #expect(reading == .unreadable)
+    let decision = CaptureGate.decide(conditions { $0.focusedElement = reading })
+    #expect(decision.stops == everyStream(.captureFault))
+  }
+
+  @Test func missingAccessibilityOnEitherReadIsAMissingPermission() {
+    #expect(
+      FocusedElement.reading(role: .permissionMissing, subrole: .absent) == .permissionMissing)
+    #expect(
+      FocusedElement.reading(role: .string("AXTextField"), subrole: .permissionMissing)
+        == .permissionMissing)
   }
 }
 
