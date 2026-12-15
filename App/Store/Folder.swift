@@ -172,18 +172,18 @@ final class Folder {
     guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else { throw failure(name) }
   }
 
-  /// Removes every entry in this folder but `keeping`, without following a link. A folder is
+  /// Removes every entry in this folder but those in `keeping`, without following a link. A folder is
   /// emptied first, down to `depth` levels, and a folder found at that depth is moved into `top`
   /// under a new name for a later pass. Each pass lists the folder again, until a pass removes
   /// nothing, so neither a deep tree nor a folder with many entries exhausts memory. An entry it
   /// cannot remove does not stop it from removing the others, and its error is thrown at the end.
-  func removeAll(except keeping: String? = nil, top: Folder, depth: Int = depthLimit) throws {
+  func removeAll(except keeping: Set<String> = [], top: Folder, depth: Int = depthLimit) throws {
     var firstError: (any Error)?
     var removed = true
     while removed {
       removed = false
       try forEachName { name in
-        guard name != keeping else { return }
+        guard !keeping.contains(name) else { return }
         do {
           try remove(name, top: top, depth: depth)
           removed = true

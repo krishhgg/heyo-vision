@@ -5,8 +5,9 @@ extension DiskStore {
   /// Appends a record as one line of JSON to its kind's log in the folder of the local day of its
   /// wall-clock time. A record of a type the store was not opened with, one whose version stamp
   /// carries another schema, and one longer than `lineLimit` are refused before anything is
-  /// written. The record counts as written once its JSON is in the log, even if the newline after
-  /// it failed, so the call throws only when the record is not in the log.
+  /// written, and so is every record while the marker of a failed `deleteAll` names the current
+  /// generation. The record counts as written once its JSON is in the log, even if the newline
+  /// after it failed, so the call throws only when the record is not in the log.
   public func append<Payload: RecordPayload>(_ record: Record<Payload>) throws {
     let kind = try registered(Payload.self)
     guard record.version.schema == VersionStamp.currentSchema else {
@@ -16,7 +17,8 @@ extension DiskStore {
     guard line.count <= Self.lineLimit else { throw StoreError.recordTooLong(kind) }
     guard kinds[kind]?.isReadable(line) == true else { throw StoreError.unreadableRecord(kind) }
     line.append(newline)
-    let day = dayName(record.time.date)
+    guard marked != generation else { throw StoreError.deletionPending }
+    let day = Self.dayName(record.time.date, boundary)
     try top.folder(generation).folder(day, create: true).append(line, to: kind + ".jsonl")
   }
 
@@ -75,19 +77,21 @@ extension DiskStore {
     return Payload.kind
   }
 
-  /// The name of the folder for the local day that holds `date`, such as `2026-12-15`.
-  func dayName(_ date: Date) -> String {
+  /// The name of the folder for the day that holds `date` under `boundary`, such as `2026-12-15`.
+  static func dayName(_ date: Date, _ boundary: DayBoundary) -> String {
     let day = boundary.day(containing: date)
     return String(format: "%04ld-%02ld-%02ld", day.year, day.month, day.day)
   }
 
-  /// Whether `name` is the folder name that `dayName` gives some date under the store's calendar,
-  /// so a name such as `2026-02-30` is not a day, and every name an append writes is one.
+  /// Whether `name` is the folder name that `dayName` gives some date under the Gregorian calendar
+  /// in UTC, so a name such as `2026-02-30` is not a day. Every name an append writes is one under
+  /// any time zone, and a day filed under one zone still reads under a zone that skipped its date.
   func isDay(_ name: String) -> Bool {
+    let utc = DayBoundary(timeZone: .gmt)
     guard let parts = name.wholeMatch(of: /([0-9]{4,})-([0-9]{2})-([0-9]{2})/)?.output,
-      let date = boundary.calendar.date(
-        from: DateComponents(year: Int(parts.1), month: Int(parts.2), day: Int(parts.3)))
+      let date = utc.calendar.date(
+        from: DateComponents(year: Int(parts.1), month: Int(parts.2), day: Int(parts.3), hour: 12))
     else { return false }
-    return dayName(date) == name
+    return Self.dayName(date, utc) == name
   }
 }

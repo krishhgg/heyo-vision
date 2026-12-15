@@ -28,8 +28,12 @@ public actor DiskStore {
   let top: Folder
   /// The name of the current generation folder.
   var generation: String
-  /// Whether the open found a folder that is not empty at the deletion marker's name. The store
-  /// leaves it as it is and never reads it, and the next `deleteAll` removes it.
+  /// The generation that the deletion marker names, from the moment a `deleteAll` publishes the
+  /// marker until one removes it. While it is the current generation, appends are refused.
+  var marked: String?
+  /// Whether the open found a folder at the deletion marker's name that it could not remove, for
+  /// example because the folder is not empty. The store leaves it as it is and never reads it,
+  /// and the next `deleteAll` removes it.
   public nonisolated let foundFolderAtMarker: Bool
 
   /// One payload kind: its type and a check that a log line reads back as one of its records.
@@ -90,8 +94,8 @@ public actor DiskStore {
   /// there is none. The current generation is the folder whose name has the greatest sequence
   /// number, and of two with the same number, the one whose whole name sorts last. A marker that
   /// names it finishes the deletion. Anything else at the marker's name loses that name, except a
-  /// folder that is not empty, which stays and is reported. Every other entry under the root is
-  /// left as it is and never read or written.
+  /// folder that cannot be removed, which stays and is reported. Every other entry under the root
+  /// is left as it is and never read or written.
   static func openGeneration(in top: Folder) throws -> (String, Bool) {
     var current: String?
     var marked = false
@@ -122,8 +126,11 @@ public actor DiskStore {
   }
 
   /// The generation the marker names, or nil when the marker is not a regular file with one link
-  /// holding a single line within `metadataLimit`.
+  /// holding a single line within `metadataLimit`. The size is checked before the file is opened.
   static func readMarker(_ top: Folder) throws -> String? {
+    guard let entry = try top.status(of: marker), entry.isPlain,
+      entry.st_size <= off_t(metadataLimit)
+    else { return nil }
     let handle: FileHandle?
     do {
       handle = try top.file(marker, writing: false)
@@ -143,20 +150,33 @@ public actor DiskStore {
   /// It first removes every entry under the root but the current generation, without following a
   /// link. It then publishes the marker, which names the current generation, empties that
   /// generation, renames it to the next sequence number and removes the marker. If the app stops
-  /// after the marker is published, the next open finishes the deletion.
+  /// after the marker is published, the next open finishes the deletion. If the call fails after
+  /// the marker is published and before the generation is renamed, the marker still names the
+  /// current generation. Appends are then refused with `deletionPending`, and the next call keeps
+  /// the marker and goes on from there.
   public func deleteAll() throws {
+    let resuming = marked == generation
     var strayError: (any Error)?
     do {
-      try top.removeAll(except: generation, top: top)
+      try top.removeAll(except: resuming ? [generation, Self.marker] : [generation], top: top)
     } catch {
       strayError = error
     }
     try top.hook?("removed the rest")
-    let draft = Self.marker + ".draft"
-    try top.append(Data((generation + "\n").utf8), to: draft)
-    try top.move(draft, to: top, as: Self.marker)
+    if !resuming {
+      let draft = "draft-\(UUID().uuidString)"
+      try top.append(Data((generation + "\n").utf8), to: draft)
+      do {
+        try top.move(draft, to: top, as: Self.marker)
+      } catch {
+        try? top.unlink(draft)
+        throw error
+      }
+      marked = generation
+    }
     try top.hook?("published the marker")
     try Self.finishDeletion(of: &generation, in: top)
+    marked = nil
     if let strayError { throw strayError }
   }
 
@@ -223,6 +243,9 @@ public enum StoreError: Error, Equatable {
   case recordTooLong(String)
   /// Another store holds the root open.
   case rootInUse
+  /// A delete-all failed and its marker still names the current generation, so the next open
+  /// would remove whatever the store wrote now. The store takes no record while that holds.
+  case deletionPending
   /// A link, a special file, a file with more than one link, a file where a folder belongs or a
   /// folder where a file belongs, at this path under the root. The store never follows, writes
   /// or changes one.

@@ -910,10 +910,11 @@ struct DiskStoreTests {
     }
   }
 
-  @Test func deleteAllDeletesTheRecordsAndReportsAnEntryItCannotOpen() async throws {
+  @Test(arguments: ["closed", "deleting.draft"])
+  func deleteAllDeletesTheRecordsAndReportsAnEntryItCannotOpen(name: String) async throws {
     try await withRoot { root in
       try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
-      let closed = root.appending(path: "closed")
+      let closed = root.appending(path: name)
       try place("folder", at: closed, target: closed)
       try setMode(0, of: closed)
       defer { try? setMode(0o700, of: closed) }
@@ -923,10 +924,65 @@ struct DiskStoreTests {
         let read = try await store.records(CaptureGap.self)
         #expect(read.value.isEmpty)
       }
-      #expect(try names(in: root) == [try current(in: root), "closed"])
+      #expect(try names(in: root) == [try current(in: root), name])
       #expect(sequence(of: try current(in: root)) == 2)
       try setMode(0o700, of: closed)
       try fileManager.removeItem(at: closed)
+    }
+  }
+
+  /// A delete-all that fails after its marker is published leaves the marker, so the next open
+  /// would remove a record written in between. The store refuses the record instead.
+  @Test func refusesAnAppendWhileAFailedDeleteAllIsPending() async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in
+        try await store.append(gap(1, at: try noon()))
+        let closed = root.appending(path: "\(try current(in: root))/closed")
+        try place("folder", at: closed, target: closed)
+        try setMode(0, of: closed)
+        defer { try? setMode(0o700, of: closed) }
+        let error = await #expect(throws: POSIXError.self) { try await store.deleteAll() }
+        #expect(error?.code == .EACCES)
+        try setMode(0o700, of: closed)
+        await #expect(throws: StoreError.deletionPending) {
+          try await store.append(gap(2, at: try noon()))
+        }
+        try await store.deleteAll()
+        try await store.append(gap(3, at: try noon()))
+      }
+      try await reopening(root) { store in
+        let ids = try await store.records(CaptureGap.self).value.map(\.id.rawValue)
+        #expect(ids == ["gap-3"])
+      }
+      #expect(try names(in: root) == [try current(in: root)])
+      #expect(sequence(of: try current(in: root)) == 2)
+    }
+  }
+
+  /// A delete-all after one that failed keeps the published marker, so a stop during it still
+  /// ends with the records deleted at the next open.
+  @Test func aRetriedDeleteAllKeepsTheMarkerOfTheOneThatFailed() async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in
+        try await store.append(gap(1, at: try noon()))
+        try await store.append(gap(2, at: try noon().addingTimeInterval(oneDay)))
+        let day = root.appending(path: try dayPath(in: root))
+        try setMode(0, of: day)
+        defer { try? setMode(0o700, of: day) }
+        let error = await #expect(throws: POSIXError.self) { try await store.deleteAll() }
+        #expect(error?.code == .EACCES)
+        try setMode(0o700, of: day)
+        try Data("stray".utf8).write(to: root.appending(path: "notes.txt"))
+        await store.setHook(at("removed the rest") { throw Stop() })
+        await #expect(throws: Stop()) { try await store.deleteAll() }
+        #expect(try names(in: root) == [try current(in: root), "deleting"])
+      }
+      try await reopening(root) { store in
+        let read = try await store.records(CaptureGap.self)
+        #expect(read.value.isEmpty)
+      }
+      #expect(try names(in: root) == [try current(in: root)])
+      #expect(sequence(of: try current(in: root)) == 2)
     }
   }
 
@@ -1007,7 +1063,8 @@ struct DiskStoreTests {
   }
 
   @Test(arguments: [
-    "socket", "fifo", "symlink", "hard link", "two lines", "too long", "folder", "empty folder",
+    "socket", "fifo", "symlink", "hard link", "two lines", "too long", "too long and closed",
+    "folder", "empty folder", "immutable empty folder",
   ])
   func deletesNothingForAnEntryAtTheMarkersNameThatIsNotAMarker(entry: String) async throws {
     try await withTemporaryFolder { outside in
@@ -1023,22 +1080,46 @@ struct DiskStoreTests {
         let marker = root.appending(path: "deleting")
         switch entry {
         case "two lines": try Data((generation + "\n" + generation + "\n").utf8).write(to: marker)
-        case "too long":
+        case "too long", "too long and closed":
           let padding = String(repeating: " ", count: DiskStore.metadataLimit)
           try Data((generation + padding).utf8).write(to: marker)
+          if entry == "too long and closed" { try setMode(0, of: marker) }
+        case "immutable empty folder":
+          try place("empty folder", at: marker, target: target)
+          guard chflags(marker.path, UInt32(UF_IMMUTABLE)) == 0 else { throw POSIXError(.EIO) }
         default: try place(entry, at: marker, target: target)
         }
+        defer { chflags(marker.path, 0) }
+        // A folder the open cannot remove stays and is reported.
+        let stays = entry == "folder" || entry == "immutable empty folder"
         try await reopening(root) { store in
           let read = try await store.records(CaptureGap.self)
           #expect(read.value.map(\.id.rawValue) == ["gap-1"])
-          #expect(store.foundFolderAtMarker == (entry == "folder"))
+          #expect(store.foundFolderAtMarker == stays)
         }
-        #expect(
-          try names(in: root) == (entry == "folder" ? [generation, "deleting"] : [generation]))
+        #expect(try names(in: root) == (stays ? [generation, "deleting"] : [generation]))
         #expect(try snapshot(outside) == before)
         try await reopening(root) { store in try await store.deleteAll() }
         #expect(try names(in: root).count == 1)
       }
+    }
+  }
+
+  /// A file at the marker's name that the store cannot open may be a marker, so the open fails.
+  @Test func failsToOpenWhenItCannotReadAFileAtTheMarkersName() async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
+      let marker = root.appending(path: "deleting")
+      try Data((try current(in: root) + "\n").utf8).write(to: marker)
+      try setMode(0, of: marker)
+      let error = await #expect(throws: POSIXError.self) { _ = try await open(root) }
+      #expect(error?.code == .EACCES)
+      try setMode(0o600, of: marker)
+      try await reopening(root) { store in
+        let read = try await store.records(CaptureGap.self)
+        #expect(read.value.isEmpty)
+      }
+      #expect(try names(in: root) == [try current(in: root)])
     }
   }
 
@@ -1256,6 +1337,19 @@ struct DiskStoreTests {
       }
       let days = try names(in: root.appending(path: try current(in: root)))
       #expect(days == ["2026-12-14", "2026-12-15"])
+    }
+  }
+
+  /// Samoa skipped December 30, 2011, so no date has that name under its calendar.
+  @Test func readsADayFromAZoneThatSkippedItsDate() async throws {
+    let apia = try #require(TimeZone(identifier: "Pacific/Apia"))
+    try await withRoot { root in
+      let date = try Date("2011-12-30T12:00:00Z", strategy: .iso8601)
+      try await reopening(root) { store in try await store.append(gap(1, at: date)) }
+      try await reopening(root, zone: apia) { store in
+        let read = try await store.records(CaptureGap.self)
+        #expect(read.value.map(\.id.rawValue) == ["gap-1"] && read.unread.isEmpty)
+      }
     }
   }
 
