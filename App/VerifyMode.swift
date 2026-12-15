@@ -12,7 +12,7 @@ import Core
   let capabilities = fixture.map(FixtureCapability.all) ?? systemCapabilities()
   let screenIsLocked: () -> Bool?
   if fixture == nil {
-    screenIsLocked = sessionScreenIsLocked
+    screenIsLocked = { sessionKeys()?.locked }
   } else {
     // The fake screen reads as unlocked three times, then as locked.
     var reads = 0
@@ -131,11 +131,16 @@ extension Evidence.Build {
   }
 }
 
-/// Reads the login session's lock key, or nil when the process has no window server session.
-/// Apple does not document the `CGSSessionScreenIsLocked` key. A missing key reads as unlocked.
-func sessionScreenIsLocked() -> Bool? {
+/// Reads the login session's lock and console keys, or nil when the process has no window server
+/// session. Apple documents `kCGSessionOnConsoleKey` but not the lock key,
+/// `CGSSessionScreenIsLocked`. A missing key reads as false, so a missing lock key reads as
+/// unlocked.
+func sessionKeys() -> (locked: Bool, onConsole: Bool)? {
   guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
-  return session["CGSSessionScreenIsLocked"] as? Bool ?? false
+  return (
+    session["CGSSessionScreenIsLocked"] as? Bool ?? false,
+    session[kCGSessionOnConsoleKey] as? Bool ?? false
+  )
 }
 
 /// A fake capability for fixture mode. It never uses the camera, the screen, Accessibility or the

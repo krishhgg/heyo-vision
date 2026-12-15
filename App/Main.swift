@@ -29,16 +29,35 @@ enum Main {
       }
     case .evaluate(let options):
       exit(evaluate(options))
+    case .probe(let path, let watchOnly):
+      guard let log = ProbeLog(path: path) else { fail("cannot open the probe log at \(path)") }
+      runWithoutWindows { await Probe(log: log).run(watchOnly: watchOnly) }
+    case .mark(let path, let name):
+      guard let log = ProbeLog(path: path) else { fail("cannot open the probe log at \(path)") }
+      log.write("mark \(name)")
+      exit(0)
+    case .summarize(let path):
+      guard let data = FileManager.default.contents(atPath: path) else {
+        fail("cannot read the probe log at \(path)")
+      }
+      print(ProbeSummary(log: String(decoding: data, as: UTF8.self)).lines.joined(separator: "\n"))
+      exit(0)
     case nil:
-      let usage = """
+      fail(
+        """
         usage: --verify EVIDENCE --run ID [--fixture STEP|broken|silent] [--screen-lock]
                --evaluate EVIDENCE --hosts FILE --run ID --step STEP [--no-camera]
                  [--commit ID] [--cdhash HASH] [--signature TEAM]
-
-        """
-      FileHandle.standardError.write(Data(usage.utf8))
-      exit(2)
+               --probe LOG [--watch-only]
+               --mark LOG --name NAME
+               --summarize LOG
+        """)
     }
+  }
+
+  private static func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("\(message)\n".utf8))
+    exit(2)
   }
 }
 

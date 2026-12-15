@@ -28,12 +28,15 @@ A test starts only if a status read just before the start says granted, because 
 
 The `verify` mode reads the four states in a fresh app process, runs the test of each granted capability, writes the evidence file and quits. Its screen lock step runs no test. It reads the session's lock key every 100 ms while the person locks the screen and keeps only the check's result, which says whether the key read as unlocked and then as locked.
 
+The `probe` mode measures timing and delivery, as `docs/decisions.md` says. Every 100 ms it reads the four states and the session's lock and console keys. It starts each capability whose permission reads as granted and keeps it running until the probe stops. Each delivery adds a line with the time and the capability's name. Frames are dropped as they arrive, and each modifier key event is passed on by its type alone. The Accessibility read keeps nothing, as in the test. The probe writes no frame, no event content, no element value or label and no window title.
+
 ## What the app writes to disk
 
 1. Settings and calibration.
 2. Numeric logs: gaze error, signals, firings, episodes, help-wanted labels (hotkey timestamps and switches to listed assistant apps), comparison runs (arm IDs, rankings, token counts, latency and cost), live offer outcomes, capture gaps, marks and daily counts. These hold numbers, timestamps, bundle IDs, and signal, detector, rule, arm and provider identifiers, and may include click positions and gaze estimates.
 3. Captured contexts and answers: full screenshots, crops, typed questions and model answers. Crops are also saved for queued signals and shadow episodes, without a question being asked, so they can be reviewed. All of these live under the app's Application Support folder, are excluded from Time Machine, are deleted after 14 days, and can be exported or deleted at once from the menu.
 4. Verification evidence: a random run identifier, OS and build identifiers, permission states, capability results and contacted hostnames. The screen lock check's result counts as a capability result. Hosts are numeric addresses with a port, as `lsof` reports them. `scripts/verify.sh` keeps the evidence under `.local/verify/`, which git ignores, and the app's verify modes refuse to write or read evidence anywhere else.
+5. Probe logs: on each line the uptime and continuous clock times, then one of these: the four permission states with the lock and console keys, the name of a capability with each delivery, or with each failure's reason and error code, the name of a skipped capability, the name of a session, lock, sleep or wake notice, a clock span or session read duration, a phase name, the probe's start or end, or the name of the person's step. `scripts/probe.sh` keeps the log under `.local/probe/`, which git ignores.
 
 ## When the app calls a model
 

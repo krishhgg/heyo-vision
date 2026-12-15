@@ -8,6 +8,13 @@ public enum LaunchMode: Equatable, Sendable {
   case verify(evidence: String, run: String, fixture: Fixture?, screenLock: Bool)
   /// Adds what the script observed to the evidence, prints the verdict and exits with its code.
   case evaluate(EvaluateOptions)
+  /// Measures timing and delivery and appends each sample to the log until it is stopped. A probe
+  /// started again after it quit skips straight to watching the capabilities.
+  case probe(log: String, watchOnly: Bool)
+  /// Appends one of the person's step marks to the probe log, on the probe's clocks.
+  case mark(log: String, name: String)
+  /// Prints the summary of a probe log.
+  case summarize(log: String)
 
   /// Returns nil when the arguments start with a mode name but do not fit that mode.
   public init?(arguments: [String]) {
@@ -41,6 +48,23 @@ public enum LaunchMode: Equatable, Sendable {
           noCamera: options.has("--no-camera"),
           commit: options["--commit"], cdhash: options["--cdhash"],
           signature: options["--signature"]))
+    case "--probe":
+      guard let options = Options(arguments, values: ["--probe"], flags: ["--watch-only"]),
+        let log = options["--probe"]
+      else { return nil }
+      self = .probe(log: log, watchOnly: options.has("--watch-only"))
+    case "--mark":
+      // A name is one word, so that it cannot break a log line.
+      guard let options = Options(arguments, values: ["--mark", "--name"], flags: []),
+        let log = options["--mark"], let name = options["--name"], !name.isEmpty,
+        name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
+      else { return nil }
+      self = .mark(log: log, name: name)
+    case "--summarize":
+      guard let options = Options(arguments, values: ["--summarize"], flags: []),
+        let log = options["--summarize"]
+      else { return nil }
+      self = .summarize(log: log)
     default:
       self = .menuBar
     }

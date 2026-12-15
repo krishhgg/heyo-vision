@@ -48,6 +48,10 @@ macOS records the app's designated requirement with each grant, and a grant surv
 
 Sign with a fixed identity before a real run, or macOS forgets the grants at every rebuild.
 
+## Probe
+
+`scripts/probe.sh` starts the built app through `open` in its probe mode, which measures timer ticks, clock reads, session reads and how each capability delivers. Grant all four permissions first. The probe spends about 5 minutes on its own measurements, then the script asks you to lock the screen, switch users, sleep the Mac and turn off each permission in turn. Each step can be skipped. The log goes to `.local/probe/`, and the script prints its summary at the end. A full run takes at least 30 minutes, most of it in the sleep step.
+
 ## Layout
 
 - `Core`: pure Swift logic with no camera, screen, disk or network access.
