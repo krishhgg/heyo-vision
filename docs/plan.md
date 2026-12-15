@@ -152,7 +152,7 @@ Pull requests:
 1. Repository layout and CI together. XcodeGen project with the three targets, `ModelClient` as a dynamic framework, a fixed local signing identity through a gitignored `Local.xcconfig`, an unsigned build configuration for CI, and `docs/` with this plan, `decisions.md`, `status.md` and `privacy.md`. The workflow runs on the `macos-26` runner with Xcode pinned. It installs XcodeGen, builds without signing, runs tests and `swift format` lint, and runs the privacy checks.
 2. Schema in `Core`. Versioned records with decision inputs kept apart from labels, the shared clock and coordinate conventions, daily counts, the capture-gap record and the retention rules.
 3. App shell with the first `verify`. A menu-bar app with a permission screen for Camera, Screen Recording, Accessibility and Input Monitoring, a pause switch, and the capture gate. Its screen capture test uses the include-list filter from the start. The `verify` script and its fixture mode arrive in this pull request and are extended alongside each later capability.
-4. Disk store. Storage under Application Support with Time Machine exclusion, 14-day deletion, export and delete-all.
+4. Disk store. Record logs under Application Support with Time Machine exclusion and delete-all. Captured items, their 336-hour sweep and export move to section 2.
 
 User steps: grant the four permissions on the development machine, then deny one, grant part and revoke one when `verify` asks. Grant three on the Mac mini, then deny one, grant part and revoke one when `verify` asks.
 
@@ -203,7 +203,8 @@ Pull requests:
 2. Screen capture and the frame buffer. A low-resolution stream for change detection, compressed full-resolution frames at about one per second, the include-list filter rebuilt when the running apps change, a memory ceiling with a stated eviction rule, and capture gaps logged. `verify` checks that Notification Center banners are absent from frames.
 3. Cursor signals in `Core`: dwell, back-and-forth between two regions, wandering without a click, repeated clicks with no screen change, and undo burst.
 4. Gaze signals in `Core`, only if gaze passed section 1: fixation dwell on a region, and alternation between two regions.
-5. Timeline and review queue. A window that lists recent signals with their crops. The app draws the review queue at random within each signal type.
+5. Captured items and export. The store saves captured contexts and answers, sweeps them 336 hours after they were created, and exports everything it holds. This pull request merges before the first code that saves a crop.
+6. Timeline and review queue. A window that lists recent signals with their crops. The app draws the review queue at random within each signal type.
 
 Deferred: fast scroll reversal, app switching, reading, gaze away from the cursor, and per-user baselines.
 
@@ -259,7 +260,7 @@ Pull requests:
 2. Episodes and shadow records. Firings close together in time and place form one episode. An episode writes one record.
 3. Help-wanted labels. A question asked through the hotkey marks the two minutes before it. Bringing a listed assistant app to the front is logged as a separate, weaker label.
 4. Review page and shadow limits. The hourly cap of 3 and the cooldown live in `Core`. In shadow mode no offer is shown, so the cooldown starts after every surviving episode. The cooldown starts at 10 minutes and is frozen with the rule version. The page draws episodes at random from those that survive, shows the crops, generates the offer text when the user presses Send, and takes a mark of useful, not useful or unsure.
-5. Metrics and unlock gate in `Core`. Share of reviewed episodes marked useful, share of help-wanted moments that an episode preceded, episodes per hour of capture, and the section 5 unlock calculation with its day-resampling bootstrap and per-rule floor.
+5. Metrics and unlock gate in `Core`. Daily counts return here, computed from the logs. Share of reviewed episodes marked useful, share of help-wanted moments that an episode preceded, episodes per hour of capture, and the section 5 unlock calculation with its day-resampling bootstrap and per-rule floor.
 
 The run has two periods. In the tuning period, rules may change. Then one rule version is frozen. The evaluation period lasts at least 7 days after the freeze and continues until 100 reviewed episodes from that period would have survived the hourly cap and the cooldown. If it reaches 28 days without them, the result is inconclusive.
 
