@@ -3,6 +3,7 @@ import AppKit
 import Carbon.HIToolbox
 import Core
 import Observation
+import Synchronization
 
 /// Reads the live conditions for the capture gate and keeps its current decision for the menu.
 ///
@@ -13,7 +14,6 @@ import Observation
 @MainActor @Observable
 final class LiveCaptureGate {
   private static let pausedKey = "capturePaused"
-  private static let exclusionsKey = "excludedBundleIDs"
   /// How many times a focus read is repeated at once when a transition made its result out of date.
   private static let focusAttempts = 3
   /// How many times `now()` reads the clocks before it gives up on measuring the time slept.
@@ -34,8 +34,11 @@ final class LiveCaptureGate {
   /// The process never outlives a boot, so one identifier for each launch tells boots apart.
   @ObservationIgnored private let boot = UUID()
   @ObservationIgnored private var readings = GateReadings()
-  @ObservationIgnored private var exclusionEntries: Reading<[String]>?
   @ObservationIgnored private var exclusions: Reading<ExclusionList> = .unconfirmed
+  /// Set when the saved exclusions may have changed, on whatever thread key-value observing
+  /// reports it.
+  @ObservationIgnored private let exclusionsStale = Mutex(true)
+  @ObservationIgnored private var exclusionsObservation: NSKeyValueObservation?
   @ObservationIgnored private var readingFocus = false
   @ObservationIgnored private var focusObserver: FocusChangeObserver!
   @ObservationIgnored private var observers: [any NSObjectProtocol] = []
@@ -48,6 +51,9 @@ final class LiveCaptureGate {
     focusObserver = FocusChangeObserver { [weak self] in self?.note(.focusChanged) }
     // Observers come first, so a change during the first reads is not missed.
     observeNotifications()
+    exclusionsObservation = defaults.observe(\.excludedBundleIDs) { [weak self] _, _ in
+      self?.exclusionsStale.withLock { $0 = true }
+    }
     refresh()
     // Each tick reads the lock state, so lock reads start no more than one interval apart. A
     // tight tolerance keeps the system from moving a tick later to group it with other timers.
@@ -157,16 +163,22 @@ final class LiveCaptureGate {
     return nil
   }
 
-  /// The defaults with the user's saved entries. A saved value that is not a list of strings, or
-  /// that holds an entry that is not a well-formed name, is unreadable, which stops every stream
-  /// while the defaults still apply.
+  /// The defaults with the user's saved entries, built again only after key-value observing
+  /// reports that the saved value may have changed. A saved value that is not a list of strings,
+  /// or that holds an entry that is not a well-formed name, is unreadable, which stops every
+  /// stream while the defaults still apply.
   private func currentExclusions() -> Reading<ExclusionList> {
-    let entries = ExclusionList.savedEntries(defaults.object(forKey: Self.exclusionsKey))
-    if entries != exclusionEntries {
-      // A list with an entry that is not a well-formed name is unreadable too.
+    let stale = exclusionsStale.withLock { stale in
+      defer { stale = false }
+      return stale
+    }
+    if stale {
       exclusions =
-        if case .known(let list) = entries { ExclusionList.adding(list) } else { .unreadable }
-      exclusionEntries = entries
+        if case .known(let list) = ExclusionList.savedEntries(defaults.excludedBundleIDs) {
+          ExclusionList.adding(list)
+        } else {
+          .unreadable
+        }
       let invalid = exclusions == .unreadable
       if exclusionsInvalid != invalid { exclusionsInvalid = invalid }
     }
@@ -205,6 +217,12 @@ final class LiveCaptureGate {
       observers.append(token)
     }
   }
+}
+
+extension UserDefaults {
+  /// The user's saved exclusions under their key, so that key-value observing can report a change,
+  /// including one that another process makes.
+  @objc dynamic fileprivate var excludedBundleIDs: Any? { object(forKey: "excludedBundleIDs") }
 }
 
 /// Reads the status of the permissions that are slow to read, and never asks for one.
