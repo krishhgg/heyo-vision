@@ -7,7 +7,7 @@ In progress. No evidence recorded yet.
 | Pull request | State |
 | --- | --- |
 | 1. Repository layout and CI | In review |
-| 2. Schema in `Core` | Not started |
+| 2. Schema in `Core` | In review |
 | 3. App shell with the first `verify` | Not started |
 | 4. Disk store | Not started |
 
