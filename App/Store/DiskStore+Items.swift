@@ -36,6 +36,7 @@ extension DiskStore {
   /// staging, and the draft is renamed into place, so an item is either whole or absent. A draft
   /// that fails is removed at once, and staging is emptied again on every open and every sweep.
   public func put(_ content: Data, id: String, created: RecordTime) throws {
+    try refuseWhileDeleting()
     let id = try checkedItemID(id)
     let captured = try layout("captured")
     guard try captured.status(of: id) == nil else { throw StoreError.itemExists(id) }
@@ -56,6 +57,7 @@ extension DiskStore {
 
   /// The bytes stored under `id`. Throws if there is no such item.
   public func content(of id: String) throws -> Data {
+    try refuseWhileDeleting()
     let id = try checkedItemID(id)
     return try layout("captured").folder(id).read(id)
   }
@@ -63,6 +65,7 @@ extension DiskStore {
   /// Every item, oldest first. An entry whose creation time is missing or does not parse counts
   /// as damaged, and one whose creation time could not be read this time as unavailable.
   public func items() throws -> StoreRead<[StoredItem]> {
+    try refuseWhileDeleting()
     var read = StoreRead<[StoredItem]>(value: [])
     let captured = try layout("captured")
     for id in try captured.names() {
@@ -82,6 +85,7 @@ extension DiskStore {
   /// time is kept. A removal that fails does not stop the sweep. Record logs and counts are never
   /// swept.
   public func sweepExpired(now: Date) throws -> SweepReport {
+    try refuseWhileDeleting()
     var report = SweepReport()
     let staging = try layout("staging")
     for name in try staging.names() {

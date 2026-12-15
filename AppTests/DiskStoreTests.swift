@@ -207,6 +207,12 @@ private func removeNest(in folder: URL) throws {
   }
 }
 
+/// Sets or clears the user immutable flag, which stops even the owner from changing, renaming or
+/// removing the entry.
+private func setImmutable(_ on: Bool, _ url: URL) throws {
+  try fileManager.setAttributes([.immutable: on], ofItemAtPath: url.path)
+}
+
 private let emptyLayout = ["captured", "logs", "staging"]
 
 /// The steps of a delete-all, each one a point where the app can be killed.
@@ -1299,6 +1305,87 @@ struct DiskStoreTests {
         let other = try LockingProcess(root: root, waiting: false)
         #expect(other.answer() == "busy")
       }
+    }
+  }
+
+  @Test func refusesEveryOtherCallUntilADeleteAllFinishes() async throws {
+    try await withTemporaryFolder { outside in
+      try await withRoot { root in
+        let logs = root.appending(path: "logs")
+        defer { try? setImmutable(false, logs) }
+        try await reopening(root) { store in
+          try await store.append(gap(1, at: try noon()))
+          try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+          try setImmutable(true, logs)
+          await #expect(throws: POSIXError(.EPERM)) { try await store.deleteAll() }
+          let unfinished = StoreError.deleteAllUnfinished
+          await #expect(throws: unfinished) {
+            try await store.put(syntheticImage(2), id: "crop-2.png", created: time(try noon()))
+          }
+          await #expect(throws: unfinished) { try await store.append(gap(2, at: try noon())) }
+          await #expect(throws: unfinished) {
+            try await store.addCapture(
+              .input, from: try noon(), until: try noon().addingTimeInterval(1))
+          }
+          await #expect(throws: unfinished) { try await store.records(CaptureGap.self) }
+          await #expect(throws: unfinished) { try await store.dailyCounts() }
+          await #expect(throws: unfinished) { try await store.items() }
+          await #expect(throws: unfinished) { try await store.content(of: "crop-1.png") }
+          await #expect(throws: unfinished) { try await store.sweepExpired(now: try noon()) }
+          await #expect(throws: unfinished) {
+            try await store.export(to: outside.appending(path: "Export"))
+          }
+          #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == [])
+
+          // A delete-all called again finishes the first one.
+          try setImmutable(false, logs)
+          try await store.deleteAll()
+          #expect(try fileManager.subpathsOfDirectory(atPath: root.path).sorted() == emptyLayout)
+          try await store.append(gap(3, at: try noon()))
+          #expect(try await store.records(CaptureGap.self).value.map(\.id.rawValue) == ["gap-3"])
+          #expect(try await store.items().value.isEmpty)
+
+          // So does the next open.
+          try setImmutable(true, logs)
+          await #expect(throws: POSIXError(.EPERM)) { try await store.deleteAll() }
+        }
+        await #expect(throws: POSIXError(.EPERM)) { try await open(root) }
+        try setImmutable(false, logs)
+        try await reopening(root) { store in
+          let read = try await store.records(CaptureGap.self)
+          let paths = try fileManager.subpathsOfDirectory(atPath: root.path)
+          #expect(read.value.isEmpty)
+          #expect(paths.sorted() == emptyLayout)
+        }
+      }
+    }
+  }
+
+  @Test func deleteAllRemovesEntriesItDidNotMake() async throws {
+    try await withTemporaryFolder { outside in
+      let target = outside.appending(path: "notes.txt")
+      try Data("outside".utf8).write(to: target)
+      try setMode(0o644, of: target)
+      try await withStore { store, root in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+        let extra = root.appending(path: "extra/captured/crop-1.png")
+        try fileManager.createDirectory(at: extra, withIntermediateDirectories: true)
+        try syntheticImage(1).write(to: extra.appending(path: "crop-1.png"))
+        try fileManager.linkItem(
+          at: root.appending(path: "captured/crop-1.png/crop-1.png"),
+          to: root.appending(path: "copy.png"))
+        try fileManager.linkItem(at: target, to: root.appending(path: "notes.txt"))
+        try fileManager.createSymbolicLink(
+          at: root.appending(path: "link"), withDestinationURL: outside)
+        try #require(mkfifo(root.appending(path: "pipe").path, 0o600) == 0)
+        try await store.deleteAll()
+        #expect(try fileManager.contentsOfDirectory(atPath: root.path).sorted() == emptyLayout)
+        #expect(try fileManager.subpathsOfDirectory(atPath: root.path).sorted() == emptyLayout)
+      }
+      #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == ["notes.txt"])
+      #expect(try readFile(target) == Data("outside".utf8))
+      #expect(try entryStatus(target).st_mode & 0o777 == 0o644)
     }
   }
 }

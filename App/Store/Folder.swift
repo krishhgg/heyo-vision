@@ -131,16 +131,23 @@ final class Folder {
     guard moved == 0 else { throw failure(name) }
   }
 
-  /// Removes the entry `name` and everything in it, down to `depth` levels of folders. A symlink
-  /// or a file with more than one link loses this name and is never followed or changed.
-  func remove(_ name: String, depth: Int = Folder.depthLimit) throws {
+  /// Removes the entry `name` and everything in it, down to `depth` levels of folders. A deeper
+  /// folder is moved into `overflow` under a new name, for a later pass to remove, or refused
+  /// when there is no `overflow`. A symlink or a file with more than one link loses this name and
+  /// is never followed or changed.
+  func remove(_ name: String, depth: Int = Folder.depthLimit, overflow: Folder? = nil) throws {
     guard let status = try status(of: name) else { return }
     let isFolder = status.st_mode & S_IFMT == S_IFDIR
     if isFolder {
-      guard depth > 0 else { throw StoreError.unsupportedEntry(subpath(name)) }
+      guard depth > 0 else {
+        guard let overflow else { throw StoreError.unsupportedEntry(subpath(name)) }
+        return try move(name, to: overflow, as: UUID().uuidString, replacing: false)
+      }
       if status.st_mode & 0o700 != 0o700 { try setMode(of: name, to: 0o700) }
       let child = try folder(name)
-      for entry in try child.names() { try child.remove(entry, depth: depth - 1) }
+      for entry in try child.names() {
+        try child.remove(entry, depth: depth - 1, overflow: overflow)
+      }
     }
     guard unlinkat(descriptor, name, isFolder ? AT_REMOVEDIR : 0) == 0 else {
       throw failure(name)

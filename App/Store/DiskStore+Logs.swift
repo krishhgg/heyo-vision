@@ -30,6 +30,7 @@ extension DiskStore {
   /// carries another schema, is refused before anything is written. Once the line is written the
   /// append has succeeded, and nothing after it can fail.
   public func append<Payload: RecordPayload>(_ record: Record<Payload>) throws {
+    try refuseWhileDeleting()
     let kind = try registered(Payload.self)
     guard record.version.schema == VersionStamp.currentSchema else {
       throw StoreError.notCurrentSchema(record.version.schema)
@@ -49,6 +50,7 @@ extension DiskStore {
   public func records<Payload: RecordPayload>(
     _ type: Payload.Type
   ) throws -> StoreRead<[Record<Payload>]> {
+    try refuseWhileDeleting()
     let file = try registered(type) + ".jsonl"
     let logs = try layout("logs")
     let days = try days(in: logs)
@@ -82,6 +84,7 @@ extension DiskStore {
   /// counts cannot be used keeps its file as it is, and so does a day whose total would not be a
   /// finite number, so that day's part of the stretch is not saved.
   public func addCapture(_ stream: CaptureStream, from start: Date, until end: Date) throws {
+    try refuseWhileDeleting()
     let parts = [Day: DailyCounts]()
       .adding(capture: stream, from: start, until: end, boundary: boundary)
     for part in parts.values {
@@ -103,6 +106,7 @@ extension DiskStore {
   /// cannot be used is left out and counted as unread by cause, and so is an entry in the logs
   /// that is not a folder named for a real day.
   public func dailyCounts() throws -> StoreRead<[Day: DailyCounts]> {
+    try refuseWhileDeleting()
     let logs = try layout("logs")
     let days = try days(in: logs)
     var read = StoreRead<[Day: DailyCounts]>(value: [:], unread: days.unread)

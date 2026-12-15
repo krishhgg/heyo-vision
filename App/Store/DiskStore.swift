@@ -98,6 +98,11 @@ public actor DiskStore {
     return Payload.kind
   }
 
+  /// Refuses every call but `deleteAll` while a delete-all has begun and not finished.
+  func refuseWhileDeleting() throws {
+    if try top.status(of: "deleting") != nil { throw StoreError.deleteAllUnfinished }
+  }
+
   /// Copies the logs, the counts and the captured items into `destination`, a new folder in the
   /// store's own layout, with folders at 0700 and files at 0600. The folder that will hold
   /// `destination` must exist and must not be the root or inside it, which is decided by
@@ -105,6 +110,7 @@ public actor DiskStore {
   /// is only read. If the copy fails, it removes what it copied, and if that fails it throws
   /// `exportNotRemoved` with the path that remains.
   public func export(to destination: URL) throws {
+    try refuseWhileDeleting()
     let name = destination.lastPathComponent
     guard !name.isEmpty, name != ".", name != "..", name != "/" else {
       throw StoreError.badName(name)
@@ -133,8 +139,10 @@ public actor DiskStore {
     }
   }
 
-  /// Deletes the logs, the counts, the captured items and the staging folder, and leaves empty
-  /// folders so the store works again. The root, its backup exclusion and its lock stay.
+  /// Deletes everything under the root, including entries the store did not make, and leaves
+  /// empty folders so the store works again. The root, its backup exclusion and its lock stay.
+  /// Once `deleting` exists, the delete-all has begun, and every call but `deleteAll` throws
+  /// `deleteAllUnfinished` until this call, a later one or the next open finishes it.
   public func deleteAll() throws {
     counted = [:]
     _ = try layout("deleting")
@@ -142,14 +150,20 @@ public actor DiskStore {
     try prepare()
   }
 
-  /// Creating `deleting` commits a delete-all. From then on, every open finishes it before the
-  /// store is ready. Each folder that holds data is renamed into `deleting`, under a fresh name
-  /// so a folder left by an earlier attempt is never in the way, and then `deleting` is removed.
+  /// Renames every entry under the root but `deleting` into `deleting` under a fresh name, so an
+  /// entry left by an earlier attempt is never in the way, and then removes each one with a walk
+  /// of its own. A folder deeper than a walk goes is moved to the top of `deleting` and removed in
+  /// a later pass, so a deep tree cannot stop a delete-all. Then `deleting` is removed.
   func finishDeleteAll() throws {
     try top.setMode(of: "deleting", to: 0o700)
     let doomed = try top.folder("deleting")
-    for name in ["logs", "captured", "staging"] where try top.status(of: name) != nil {
-      try top.move(name, to: doomed, as: "\(name)-\(UUID().uuidString)", replacing: false)
+    for name in try top.names() where name != "deleting" {
+      try top.move(name, to: doomed, as: UUID().uuidString, replacing: false)
+    }
+    var names = try doomed.names()
+    while !names.isEmpty {
+      for name in names { try doomed.remove(name, overflow: doomed) }
+      names = try doomed.names()
     }
     try top.remove("deleting")
   }
@@ -192,6 +206,9 @@ public enum StoreError: Error, Equatable {
   case destinationInsideStore
   /// A failed export could not remove what it copied. The path is what remains.
   case exportNotRemoved(String)
+  /// A delete-all has begun and not finished. Every call but `deleteAll` throws this until a
+  /// `deleteAll` call or the next open finishes it.
+  case deleteAllUnfinished
   /// Another store holds the root open.
   case rootInUse
   /// A symlink, a special file, a file with more than one link, a file where a folder belongs, or
