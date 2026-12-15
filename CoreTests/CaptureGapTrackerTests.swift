@@ -167,6 +167,9 @@ struct CaptureGateReplayTests {
         keys: "SECRET-lingering", expected: .secureInput),
       Step(second: 50, change: { $0.secureInput = .known(false) }, keys: "search", expected: nil),
       Step(
+        second: 55, change: { $0.focusedElement = .unconfirmed }, keys: "SECRET-unchecked",
+        expected: .unconfirmed),
+      Step(
         second: 60, change: { $0.focusedElement = .permissionMissing }, keys: "SECRET-unread",
         expected: .permissionMissing),
       Step(
@@ -174,12 +177,12 @@ struct CaptureGateReplayTests {
         expected: nil),
       Step(second: 80, change: { $0.paused = true }, keys: "SECRET-paused", expected: .userPaused),
       Step(
-        second: 90, change: { $0.screenLocked = true }, keys: "SECRET-locked",
+        second: 90, change: { $0.screenLocked = .known(true) }, keys: "SECRET-locked",
         expected: .userPaused),
       Step(
         second: 100, change: { $0.paused = false }, keys: "SECRET-login",
         expected: .screenLocked),
-      Step(second: 110, change: { $0.screenLocked = false }, keys: "done", expected: nil),
+      Step(second: 110, change: { $0.screenLocked = .known(false) }, keys: "done", expected: nil),
     ]
     var current = clearConditions()
     var tracker = CaptureGapTracker()
@@ -206,8 +209,8 @@ struct CaptureGateReplayTests {
     #expect(
       inputGaps == [
         ["excludedApp", "10", "30"], ["secureTextField", "30", "40"], ["secureInput", "40", "50"],
-        ["permissionMissing", "60", "70"], ["userPaused", "80", "100"],
-        ["screenLocked", "100", "110"],
+        ["unconfirmed", "55", "60"], ["permissionMissing", "60", "70"],
+        ["userPaused", "80", "100"], ["screenLocked", "100", "110"],
       ])
     #expect(written.count == inputGaps.count * CaptureStream.allCases.count)
   }
