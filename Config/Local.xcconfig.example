@@ -1,0 +1,7 @@
+// Copy this file to Config/Local.xcconfig, which git ignores, and fill in your identity.
+// A fixed identity keeps permission grants across rebuilds. Ad-hoc signing loses them.
+// List the identities in your keychain with: security find-identity -v -p codesigning
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = Apple Development: Your Name (ABCDE12345)
+// Your team ID. Leave it empty for a self-signed certificate.
+DEVELOPMENT_TEAM = ABCDE12345

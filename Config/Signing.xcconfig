@@ -1,0 +1,7 @@
+// Ad-hoc signing by default, so a fresh clone builds on any Mac. CI also turns signing off.
+// For a fixed local identity, copy Local.xcconfig.example to Local.xcconfig (gitignored).
+#include "Product.xcconfig"
+CODE_SIGN_IDENTITY = -
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM =
+#include? "Local.xcconfig"

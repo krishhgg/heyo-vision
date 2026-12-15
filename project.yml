@@ -1,0 +1,73 @@
+name: Heyo
+options:
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config/Signing.xcconfig
+  Release: Config/Signing.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  # Pure logic. No camera, screen, disk or network access.
+  Core:
+    type: library.static
+    platform: macOS
+    sources: [Core]
+  # The only target allowed to use the network.
+  ModelClient:
+    type: framework
+    platform: macOS
+    sources: [ModelClient]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).modelclient
+        GENERATE_INFOPLIST_FILE: YES
+  App:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies:
+      - target: Core
+      - target: ModelClient
+    settings:
+      base:
+        PRODUCT_NAME: $(APP_DISPLAY_NAME)
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: $(APP_DISPLAY_NAME)
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+  CoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [CoreTests]
+    dependencies:
+      - target: Core
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).coretests
+        GENERATE_INFOPLIST_FILE: YES
+  ModelClientTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [ModelClientTests]
+    dependencies:
+      - target: ModelClient
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).modelclienttests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Heyo:
+    build:
+      targets:
+        App: all
+        CoreTests: [test]
+        ModelClientTests: [test]
+    test:
+      targets: [CoreTests, ModelClientTests]
