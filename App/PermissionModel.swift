@@ -28,7 +28,7 @@ import Observation
 
   func test(_ capability: any Capability) async {
     let permission = capability.permission
-    testing.insert(permission)
+    guard testing.insert(permission).inserted else { return }
     let task = Task { await capability.test() }
     running[permission] = task
     let result = await task.value
