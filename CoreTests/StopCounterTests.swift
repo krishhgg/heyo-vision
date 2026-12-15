@@ -454,9 +454,10 @@ struct StopCounterTests {
     #expect(tracker.latest == RecordTime(boot: boot, monotonic: host(10_300), date: date(11_300)))
   }
 
-  // The clock sample fails and then the Mac sleeps for a second. The failed decision's host time
-  // is not after the next decision's, so it is its real moment and the tracker keeps it.
-  @Test func aFailedDecisionBeforeASleepKeepsItsMoment() {
+  // The clock sample fails and then the Mac sleeps for a second. The tracker takes the second
+  // between the two continuous reads as time awake, so it places the failed decision early, and
+  // never before the decision it applied last.
+  @Test func aFailedDecisionBeforeASleepIsPlacedNoEarlierThanTheLastDecision() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
     _ = tracker.apply(gate.refresh(at: at(10_000)), date: date(10_000))
@@ -464,9 +465,10 @@ struct StopCounterTests {
     #expect(tracker.apply(failed, date: date(10_100)).isEmpty)
     let woke = gate.refresh(at: at(11_300, slept: 1_000))
     let closed = tracker.apply(woke, date: date(11_300))
+    let start = RecordTime(boot: boot, monotonic: host(10_000), date: date(10_100))
     let wake = RecordTime(boot: boot, monotonic: host(10_300), date: date(11_300))
     #expect(closed.map(\.reason) == Array(repeating: .unconfirmed, count: 4))
-    #expect(closed.allSatisfy { $0.start == record(10_100) && $0.end == wake })
+    #expect(closed.allSatisfy { $0.start == start && $0.end == wake })
   }
 
   // No time counts again before the app quits. The flush places the waiting decision no later

@@ -31,8 +31,8 @@ public struct GateDecision: Equatable, Sendable {
   public let boot: UUID?
   /// The newest host time the gate has seen in this boot. A decision that allows any stream was
   /// made at a time that counted, and this is that time's host time. A decision whose clock
-  /// sample failed has the sample's continuous read less the time slept at the last time that
-  /// counted instead, when that is later. Nil when `boot` is nil.
+  /// sample failed has the sample's continuous read, capped at `Int64.max`, less the time slept
+  /// at the last time that counted instead, when that is later. Nil when `boot` is nil.
   public let host: MonotonicTime?
   /// Every stream's counter, allowed span and validity.
   public let spans: [CaptureStream: StreamSpan]
@@ -40,10 +40,12 @@ public struct GateDecision: Equatable, Sendable {
   /// `validUntil` of, each with the host time a gap starts at. That is `validUntil` less the time
   /// slept at the last time that counted, and never before the previous decision.
   let lapses: [CaptureStream: MonotonicTime]
+  /// The host time of the previous decision, which no gap in `lapses` starts before.
+  let lapseFloor: MonotonicTime?
   /// Orders decisions of one `GateReadings` value.
   let serial: Int
-  /// The continuous clock read of the decision's sample. That is the one read of a failed sample,
-  /// or the read of a time that counted. Nil for a time that did not count.
+  /// The continuous clock read of the decision's sample. That is the read of a time that counted,
+  /// or the one read of a failed sample, capped at `Int64.max`. Nil for a time that did not count.
   let read: Int64?
 }
 

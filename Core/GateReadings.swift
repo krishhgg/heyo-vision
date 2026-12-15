@@ -189,9 +189,10 @@ public struct GateReadings: Sendable {
   private var usableSlept: Int64?
   /// The continuous clock read of the first failed sample, for when no sample has succeeded.
   private var firstFailure: UInt64?
-  /// The newest continuous clock read of a failed sample in this boot. A time before it does not
-  /// count, so older evidence cannot undo a stop that a failed decision or a retry saw.
-  private var failedRead: Int64?
+  /// The newest continuous clock read the gate was given in this boot, from a time or from a
+  /// failed sample. A time whose own read is before it does not count, so older evidence cannot
+  /// end a notice or undo a stop that a failed decision or a retry saw.
+  private var newestRead: UInt64 = 0
   private var lastApp: Reading<String>?
   private var lastTrusted: Bool?
   private var lastPaused: Bool?
@@ -367,7 +368,7 @@ public struct GateReadings: Sendable {
     if latest == nil, firstFailure == nil { firstFailure = continuous }
     let since = latest.map { UInt64($0.nanoseconds) } ?? firstFailure ?? continuous
     let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
-    failedRead = max(failedRead ?? 0, Int64(clamping: continuous))
+    newestRead = max(newestRead, continuous)
     let answer = conclude(live, at: nil, clockFault: fault)
     let read = Int64(clamping: continuous)
     return record(answer, at: nil, now: read, read: read)
@@ -380,7 +381,7 @@ public struct GateReadings: Sendable {
   /// counter and `allowedSince`. `continuous` is the one continuous clock read the failed sample
   /// took, and a time before it no longer counts.
   public mutating func noteClockRetry(_ live: LiveConditions, clockFailedAt continuous: UInt64) {
-    failedRead = max(failedRead ?? 0, Int64(clamping: continuous))
+    newestRead = max(newestRead, continuous)
     let answer = conclude(live, at: latest, clockFault: false)
     end(CaptureStream.allCases.filter { !answer.allows($0) })
   }
@@ -428,7 +429,7 @@ public struct GateReadings: Sendable {
     }
     let decision = GateDecision(
       answer: answer, time: time, boot: latest?.boot, host: host, spans: spans, lapses: lapses,
-      serial: serial, read: read)
+      lapseFloor: previous?.host, serial: serial, read: read)
     previous = decision
     return decision
   }
@@ -528,9 +529,9 @@ public struct GateReadings: Sendable {
   /// clock. A time from a new boot discards everything. A time counts when it is not from a boot
   /// the gate has left, when neither clock went back against either, which for the host clock and
   /// the previous time means the time slept grew by no more than the time that passed, when its
-  /// own continuous read is not before that of a failed sample in this boot, and when its time
-  /// slept did not shrink by more than `measurementLimit`. A time that does not count discards
-  /// every reading.
+  /// own continuous read is not before the newest one of a time or a failed sample in this boot,
+  /// and when its time slept did not shrink by more than `measurementLimit`. A time that does not
+  /// count discards every reading.
   /// So does a wake. Returns whether `time` counts. Only a read that starts at such a time can
   /// allow capture, only such a time confirms or ends a notice, and only such a time counts toward
   /// the growth that ends a sleep notice.
@@ -551,8 +552,9 @@ public struct GateReadings: Sendable {
     }
     let host = time.nanoseconds - time.sleptNanoseconds
     var counts = newest.map { time.nanoseconds >= $0.time && host >= $0.host } ?? true
-    if time.read < failedRead ?? 0 { counts = false }
+    if UInt64(time.read) < newestRead { counts = false }
     newest = (max(newest?.time ?? 0, time.nanoseconds), max(newest?.host ?? 0, host))
+    newestRead = max(newestRead, UInt64(time.read))
     if let latest, latest.boot == time.boot {
       let passed = time.nanoseconds - latest.nanoseconds
       let growth = time.sleptNanoseconds - latest.sleptNanoseconds
