@@ -213,7 +213,42 @@ private func setImmutable(_ on: Bool, _ url: URL) throws {
   try fileManager.setAttributes([.immutable: on], ofItemAtPath: url.path)
 }
 
+/// Sets or clears the user append-only flag. A folder with it gains entries and loses none, so
+/// nothing in it can be renamed or removed.
+private func setAppendOnly(_ on: Bool, _ url: URL) throws {
+  try fileManager.setAttributes([.appendOnly: on], ofItemAtPath: url.path)
+}
+
+/// Checks `found` over and over for up to ten seconds, while a store call runs in another task,
+/// and returns its first value.
+private func poll<Value>(_ found: () -> Value?) throws -> Value {
+  let clock = ContinuousClock()
+  let deadline = clock.now + .seconds(10)
+  while clock.now < deadline {
+    if let value = found() { return value }
+  }
+  throw POSIXError(.ETIMEDOUT)
+}
+
+/// The first entry in `folder` that holds an entry named `inner`.
+private func entry(holding inner: String, in folder: URL) -> String? {
+  let names = (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? []
+  return names.first {
+    fileManager.fileExists(atPath: folder.appending(path: "\($0)/\(inner)").path)
+  }
+}
+
 private let emptyLayout = ["captured", "logs", "staging"]
+
+/// Ways another program can change an export while it runs.
+enum ExportChange: CaseIterable, Sendable {
+  /// Moves the folder export is building elsewhere and puts a folder of its own at that name.
+  case replacesTheDraft
+  /// Moves the folder export is building into the store.
+  case movesTheDraftIntoTheStore
+  /// Moves the folder that holds the destination into the store.
+  case movesTheParentIntoTheStore
+}
 
 /// The steps of a delete-all, each one a point where the app can be killed.
 enum DeleteAllStep: CaseIterable, Sendable {
@@ -1308,6 +1343,89 @@ struct DiskStoreTests {
     }
   }
 
+  @Test(arguments: ExportChange.allCases)
+  func neverRemovesWhatItDidNotMakeWhenAnExportChanges(by change: ExportChange) async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+        // A large file in the logs, which export copies first, gives this test time to act.
+        try Data(count: 128 << 20).write(to: root.appending(path: "logs/2026-12-15/padding"))
+        let capture = root.appending(path: "captured/crop-1.png/crop-1.png")
+        if change == .replacesTheDraft { try setMode(0o000, of: capture) }
+        defer { try? setMode(0o600, of: capture) }
+        let parent = outside.appending(path: "Exports")
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: false)
+        let export = Task { try await store.export(to: parent.appending(path: "Export")) }
+        let building = try poll { entry(holding: "logs", in: parent) }
+        let extra = root.appending(path: "extra")
+        let moved = outside.appending(path: "Moved")
+        switch change {
+        case .replacesTheDraft:
+          try fileManager.moveItem(at: parent.appending(path: building), to: moved)
+          try fileManager.createDirectory(
+            at: parent.appending(path: building), withIntermediateDirectories: false)
+          try Data("keep".utf8).write(to: parent.appending(path: "\(building)/keep"))
+        case .movesTheDraftIntoTheStore:
+          try fileManager.moveItem(at: parent.appending(path: building), to: extra)
+        case .movesTheParentIntoTheStore:
+          try fileManager.moveItem(at: parent, to: extra)
+        }
+        let expected =
+          change == .movesTheParentIntoTheStore
+          ? StoreError.destinationInsideStore
+          : StoreError.exportNotRemoved(parent.appending(path: building).path)
+        await #expect(throws: expected) { try await export.value }
+        switch change {
+        case .replacesTheDraft:
+          #expect(try fileManager.contentsOfDirectory(atPath: parent.path) == [building])
+          #expect(try readFile(parent.appending(path: "\(building)/keep")) == Data("keep".utf8))
+          #expect(try fileManager.contentsOfDirectory(atPath: moved.path) == [])
+        case .movesTheDraftIntoTheStore:
+          #expect(try fileManager.contentsOfDirectory(atPath: parent.path) == [])
+          #expect(try fileManager.contentsOfDirectory(atPath: extra.path) == [])
+        case .movesTheParentIntoTheStore:
+          #expect(try fileManager.contentsOfDirectory(atPath: extra.path) == [])
+        }
+        try await store.deleteAll()
+        #expect(try fileManager.subpathsOfDirectory(atPath: root.path).sorted() == emptyLayout)
+      }
+    }
+  }
+
+  @Test func saysWhereAnExportItCouldNotRemoveIs() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, _ in
+        try await store.append(gap(1, at: try noon()))
+        try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+        // Nothing in an append-only folder can be renamed or removed.
+        try setAppendOnly(true, outside)
+        defer { try? setAppendOnly(false, outside) }
+        var thrown: (any Error)?
+        do { try await store.export(to: outside.appending(path: "Export")) } catch {
+          thrown = error
+        }
+        let left = try fileManager.contentsOfDirectory(atPath: outside.path)
+        try #require(left.count == 1)
+        #expect(thrown as? StoreError == .exportNotRemoved(outside.appending(path: left[0]).path))
+        #expect(
+          try fileManager.contentsOfDirectory(atPath: outside.appending(path: left[0]).path) == [])
+      }
+    }
+  }
+
+  @Test func exportsAFileLargerThanOneCopyStep() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, _ in
+        let large = Data((0..<(3 << 20) + 17).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try await store.put(large, id: "screen.png", created: time(try noon()))
+        try await store.export(to: outside.appending(path: "Export"))
+        #expect(
+          try readFile(outside.appending(path: "Export/captured/screen.png/screen.png")) == large)
+      }
+    }
+  }
+
   @Test func refusesEveryOtherCallUntilADeleteAllFinishes() async throws {
     try await withTemporaryFolder { outside in
       try await withRoot { root in
@@ -1386,6 +1504,28 @@ struct DiskStoreTests {
       #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == ["notes.txt"])
       #expect(try readFile(target) == Data("outside".utf8))
       #expect(try entryStatus(target).st_mode & 0o777 == 0o644)
+    }
+  }
+
+  @Test func handlesAFolderTreeTooDeepForItsWalks() async throws {
+    try await withTemporaryFolder { outside in
+      try await withStore { store, root in
+        let captured = root.appending(path: "captured")
+        try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+        try nest(1_200, in: captured)
+        defer { try? removeNest(in: captured) }
+        let deepest = "captured" + String(repeating: "/a", count: 8)
+        await #expect(throws: StoreError.unsupportedEntry(deepest)) {
+          try await store.export(to: outside.appending(path: "Export"))
+        }
+        #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == [])
+        #expect(try await store.items().unread == [.damaged: 1])
+        let years = try noon().addingTimeInterval(3 * 365 * 86_400)
+        let report = try await store.sweepExpired(now: years)
+        #expect(report == SweepReport(expired: ["crop-1.png"], failed: ["captured/a"]))
+        try await store.deleteAll()
+        #expect(try fileManager.subpathsOfDirectory(atPath: root.path).sorted() == emptyLayout)
+      }
     }
   }
 }

@@ -48,9 +48,18 @@ final class Folder {
 
   /// The device and inode numbers of this folder.
   func identity() throws -> [UInt64] {
+    try Folder.identity(of: descriptor, path)
+  }
+
+  /// The device and inode numbers of an open file or folder.
+  static func identity(of descriptor: Int32, _ path: String) throws -> [UInt64] {
     var status = stat()
-    guard fstat(descriptor, &status) == 0 else { throw failure("") }
-    return [UInt64(UInt32(bitPattern: status.st_dev)), status.st_ino]
+    guard fstat(descriptor, &status) == 0 else { throw failure(errno, path) }
+    return identity(status)
+  }
+
+  static func identity(_ status: stat) -> [UInt64] {
+    [UInt64(UInt32(bitPattern: status.st_dev)), status.st_ino]
   }
 
   /// The names of the entries in this folder.
@@ -133,10 +142,15 @@ final class Folder {
 
   /// Removes the entry `name` and everything in it, down to `depth` levels of folders. A deeper
   /// folder is moved into `overflow` under a new name, for a later pass to remove, or refused
-  /// when there is no `overflow`. A symlink or a file with more than one link loses this name and
-  /// is never followed or changed.
-  func remove(_ name: String, depth: Int = Folder.depthLimit, overflow: Folder? = nil) throws {
+  /// when there is no `overflow`. With `made` set, only entries whose identities it holds are
+  /// removed, and any other entry stays, so the folder that holds it stays too. A symlink or a
+  /// file with more than one link loses this name and is never followed or changed.
+  func remove(
+    _ name: String, depth: Int = Folder.depthLimit, overflow: Folder? = nil,
+    made: Set<[UInt64]>? = nil
+  ) throws {
     guard let status = try status(of: name) else { return }
+    if let made, !made.contains(Folder.identity(status)) { return }
     let isFolder = status.st_mode & S_IFMT == S_IFDIR
     if isFolder {
       guard depth > 0 else {
@@ -146,7 +160,7 @@ final class Folder {
       if status.st_mode & 0o700 != 0o700 { try setMode(of: name, to: 0o700) }
       let child = try folder(name)
       for entry in try child.names() {
-        try child.remove(entry, depth: depth - 1, overflow: overflow)
+        try child.remove(entry, depth: depth - 1, overflow: overflow, made: made)
       }
     }
     guard unlinkat(descriptor, name, isFolder ? AT_REMOVEDIR : 0) == 0 else {
@@ -170,17 +184,30 @@ final class Folder {
     }
   }
 
-  /// Copies the entry `name` and everything in it into `target`, with folders at 0700 and files
-  /// at 0600 whatever their modes here. A symlink or a special file is refused.
-  func copy(_ name: String, into target: Folder) throws {
+  /// Copies the entry `name` and everything in it into `target`, down to `depth` levels of
+  /// folders, with folders at 0700 and files at 0600 whatever their modes here. It creates every
+  /// entry new, adds each one's identity to `made` and copies a file 1 MiB at a time. A symlink, a
+  /// special file, a file with more than one link or a deeper folder is refused.
+  func copy(
+    _ name: String, into target: Folder, made: inout Set<[UInt64]>, depth: Int = Folder.depthLimit
+  ) throws {
     guard let status = try status(of: name) else { return }
     switch status.st_mode & S_IFMT {
-    case S_IFDIR:
+    case S_IFDIR where depth > 0:
       let source = try folder(name)
-      let copy = try target.folder(name, create: true)
-      for entry in try source.names() { try source.copy(entry, into: copy) }
+      guard mkdirat(target.descriptor, name, 0o700) == 0 else { throw target.failure(name) }
+      let copy = try target.folder(name)
+      made.insert(try copy.identity())
+      for entry in try source.names() {
+        try source.copy(entry, into: copy, made: &made, depth: depth - 1)
+      }
     case S_IFREG:
-      try target.create(name, contents: read(name))
+      let input = try file(name, O_RDONLY)
+      let output = try target.file(name, O_WRONLY | O_CREAT | O_EXCL)
+      made.insert(try Folder.identity(of: output.fileDescriptor, target.subpath(name)))
+      while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
+        try output.write(contentsOf: chunk)
+      }
     default:
       throw StoreError.unsupportedEntry(subpath(name))
     }

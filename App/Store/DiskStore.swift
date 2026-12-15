@@ -107,36 +107,67 @@ public actor DiskStore {
   /// store's own layout, with folders at 0700 and files at 0600. The folder that will hold
   /// `destination` must exist and must not be the root or inside it, which is decided by
   /// identity, so a symlink or a different spelling of the root's path is refused too. The store
-  /// is only read. If the copy fails, it removes what it copied, and if that fails it throws
-  /// `exportNotRemoved` with the path that remains.
+  /// is only read. The copy is built in a new folder with a random name beside `destination` and
+  /// renamed to `destination` only if nothing has that name yet, so export never replaces an
+  /// entry. If the copy fails, export removes what it made and nothing else, and if it cannot, it
+  /// throws `exportNotRemoved` with the path where it built the copy.
   public func export(to destination: URL) throws {
     try refuseWhileDeleting()
     let name = destination.lastPathComponent
     guard !name.isEmpty, name != ".", name != "..", name != "/" else {
       throw StoreError.badName(name)
     }
-    let parent = try Folder.open(destination.deletingLastPathComponent().path, followingLink: true)
-    let store = try top.identity()
-    var folder = parent
-    var identity = try folder.identity()
-    // Walks up through each parent folder to the top of the file system, whose parent is itself.
-    while identity != store {
-      let up = try folder.folder("..")
-      let above = try up.identity()
-      if above == identity { break }
-      (folder, identity) = (up, above)
-    }
-    guard identity != store else { throw StoreError.destinationInsideStore }
-    guard mkdirat(parent.descriptor, name, 0o700) == 0 else { throw parent.failure(name) }
+    let place = destination.deletingLastPathComponent()
+    let parent = try Folder.open(place.path, followingLink: true)
+    try refuseInsideStore(parent)
+    guard try parent.status(of: name) == nil else { throw POSIXError(.EEXIST) }
+    let draft = ".export-" + UUID().uuidString
+    let path = place.appending(path: draft).path
+    guard mkdirat(parent.descriptor, draft, 0o700) == 0 else { throw parent.failure(draft) }
+    var made = Set<[UInt64]>()
+    let built: Folder
     do {
-      let copy = try parent.folder(name)
-      for source in ["logs", "captured"] { try top.copy(source, into: copy) }
+      built = try parent.folder(draft)
+      made.insert(try built.identity())
     } catch {
-      do { try parent.remove(name) } catch {
-        throw StoreError.exportNotRemoved(destination.path)
+      throw StoreError.exportNotRemoved(path)
+    }
+    let holdsDraft = { (name: String) in
+      try parent.status(of: name).map(Folder.identity) == built.identity()
+    }
+    do {
+      for source in ["logs", "captured"] { try top.copy(source, into: built, made: &made) }
+      try refuseInsideStore(parent)
+      guard try holdsDraft(draft) else { throw StoreError.exportNotRemoved(path) }
+      try parent.move(draft, to: parent, as: name, replacing: false)
+      guard try holdsDraft(name) else { throw StoreError.exportNotRemoved(path) }
+    } catch {
+      // Removes only what export made, through the folder it holds, and then that folder if the
+      // draft's name still holds it.
+      do {
+        for entry in try built.names() { try built.remove(entry, made: made) }
+        guard try holdsDraft(draft) else { throw StoreError.exportNotRemoved(path) }
+        try parent.remove(draft, made: made)
+      } catch {
+        throw StoreError.exportNotRemoved(path)
       }
       throw error
     }
+  }
+
+  /// Throws `destinationInsideStore` if `folder` is the root or inside it. It walks up through
+  /// each parent folder to the top of the file system, whose parent is itself.
+  private func refuseInsideStore(_ folder: Folder) throws {
+    let store = try top.identity()
+    var folder = folder
+    var identity = try folder.identity()
+    while identity != store {
+      let up = try folder.folder("..")
+      let above = try up.identity()
+      if above == identity { return }
+      (folder, identity) = (up, above)
+    }
+    throw StoreError.destinationInsideStore
   }
 
   /// Deletes everything under the root, including entries the store did not make, and leaves
@@ -204,7 +235,8 @@ public enum StoreError: Error, Equatable {
   case unreadableRecord(String)
   case itemExists(String)
   case destinationInsideStore
-  /// A failed export could not remove what it copied. The path is what remains.
+  /// A failed export could not confirm or remove the folder it built. The path is where it built
+  /// it, and anything there may hold a copy of the store's data.
   case exportNotRemoved(String)
   /// A delete-all has begun and not finished. Every call but `deleteAll` throws this until a
   /// `deleteAll` call or the next open finishes it.
