@@ -311,6 +311,120 @@ struct StopCounterRecheck2Tests {
   }
 }
 
+/// The probes of the fourth review of the stop counter.
+struct StopCounterRecheck3Tests {
+  private func record(_ nanoseconds: Int64, date ms: Int) -> RecordTime {
+    RecordTime(boot: a, monotonic: MonotonicTime(nanoseconds: nanoseconds), date: date(ms))
+  }
+
+  // A flush names the last time the host clock can hold. A decision the gate made before it,
+  // with a lapse, is placed at the flush and its lapse is left out. The sum used to overflow.
+  @Test func aDecisionAfterAFlushAtTheLastTimeIsPlacedThere() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.refresh(t(10_000)), date: date(10_000))
+    gate.noteClockRetry(live(), clockFailedAt: failed(10_700))
+    let late = gate.decide(live(), at: t(10_600, sleep: 500))
+    #expect(late.host == host(10_100))
+    _ = tracker.flush(at: record(.max, date: 15_000))
+    #expect(tracker.apply(late, date: date(10_600)).isEmpty)
+    #expect(tracker.latest == record(.max, date: 10_600))
+  }
+
+  // A flush names a time before boot, which no clock gives. Nothing is placed before boot.
+  @Test func aFlushBeforeBootDoesNotMoveADecisionBeforeBoot() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = gate.refresh(t(10_000))
+    _ = tracker.flush(at: record(-1_000_000, date: 0))
+    let stop = gate.decide(live(secure: true), clockFailedAt: failed(10_100))
+    _ = tracker.apply(stop, date: date(10_100))
+    let gaps = tracker.apply(gate.refresh(t(130_200, sleep: 120_000)), date: date(130_200))
+    #expect(input(gaps) == [Span(.secureInput, 0, 10_200)])
+  }
+
+  // A flush names the first time the host clock can hold. The count of the lapse's wall clock
+  // from it used to overflow.
+  @Test func aLapseAfterAFlushAtTheFirstTimeKeepsItsMoment() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = gate.refresh(t(10_000))
+    _ = tracker.flush(at: record(.min, date: 0))
+    let gaps = tracker.apply(gate.refresh(t(10_500)), date: date(10_500))
+    #expect(input(gaps) == [Span(.unconfirmed, 10_300, 10_500)])
+    #expect(gaps.allSatisfy { $0.start.date == date(10_500) })
+  }
+
+  // After a flush at 10400 ms, a decision is applied through `apply(_:at:)` at 10100 ms. A gate
+  // decision that follows is still placed no earlier than the flush.
+  @Test func aDecisionAppliedByTimeDoesNotLowerTheFlushBound() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.decide(live(secure: true), at: t(10_000)), date: date(10_000))
+    let pass = gate.refresh(t(10_100))
+    let stop = gate.decide(live(paused: true), at: t(10_200))
+    let closed = tracker.flush(at: record(10_400_000_000, date: 10_400))
+    #expect(input(closed) == [Span(.secureInput, 10_000, 10_400)])
+    _ = tracker.apply(pass.answer, at: record(10_100_000_000, date: 10_100))
+    _ = tracker.apply(stop, date: date(10_200))
+    _ = gate.decide(live(), at: t(10_490))
+    let gaps = tracker.apply(gate.refresh(t(10_500)), date: date(10_500))
+    #expect(input(gaps) == [Span(.userPaused, 10_400, 10_500)])
+  }
+
+  // The tracker applied nothing before a flush at 10100 ms. The lapse of the next decision takes
+  // a wall clock counted forward from the flush.
+  @Test func aLapseAfterAFlushCountsItsWallClockFromTheFlush() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = gate.refresh(t(10_000))
+    _ = tracker.flush(at: record(10_100_000_000, date: 10_100))
+    let gaps = tracker.apply(gate.refresh(t(10_600)), date: date(11_600))
+    #expect(input(gaps) == [Span(.unconfirmed, 10_300, 10_600)])
+    #expect(gaps.allSatisfy { $0.start.date == date(10_300) && $0.end.date == date(11_600) })
+  }
+
+  // A time no clock gives comes through `apply(_:at:)` and through a flush, before and after
+  // decisions with a lapse and a failed sample. No sum overflows and no gap starts before boot.
+  @Test(arguments: [Int64.min, -1, .max])
+  func aTimeNoClockGivesDoesNotOverflow(nanoseconds: Int64) {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    let allowed = gate.refresh(t(10_000))
+    var gaps = tracker.apply(allowed.answer, at: record(nanoseconds, date: 10_000))
+    gaps += tracker.apply(gate.decide(live(), clockFailedAt: failed(10_500)), date: date(10_500))
+    gaps += tracker.apply(gate.refresh(t(10_600)), date: date(10_600))
+    gaps += tracker.flush(at: record(nanoseconds, date: 10_700))
+    gaps += tracker.apply(gate.decide(live(), clockFailedAt: failed(11_000)), date: date(11_000))
+    gaps += tracker.apply(gate.refresh(t(11_100)), date: date(11_100))
+    gaps += tracker.flush(at: record(11_200_000_000, date: 11_200))
+    #expect(
+      gaps.allSatisfy { $0.start.monotonic >= host(0) && $0.start.monotonic <= $0.end.monotonic })
+    #expect(gaps.allSatisfy { $0.start.date <= $0.end.date })
+  }
+
+  // The uptime midpoint read 0.4 ms early at the last time that counted and 0.4 ms late at the
+  // next, with no sleep between. The failed decision moves 0.8 ms later, and its lapse with it.
+  @Test func aLapseMovesLaterWithItsDecision() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.refresh(t(10_000, sleep: 2_000, error: -400_000)), date: date(10_000))
+    let stop = gate.decide(live(secure: true), clockFailedAt: failed(10_500))
+    #expect(stop.host == MonotonicTime(nanoseconds: 8_499_600_000))
+    _ = tracker.apply(stop, date: date(10_500))
+    let later = gate.refresh(t(10_501, sleep: 2_000, error: 400_000))
+    let gaps = tracker.apply(later, date: date(10_501))
+    let lapse = MonotonicTime(nanoseconds: 8_300_400_000)
+    let moment = MonotonicTime(nanoseconds: 8_500_400_000)
+    let end = MonotonicTime(nanoseconds: 8_501_400_000)
+    #expect(
+      input(gaps) == [
+        Span(reason: .unconfirmed, start: lapse, end: moment),
+        Span(reason: .secureInput, start: moment, end: end),
+      ])
+  }
+}
+
 /// A fixed sequence of pseudo-random numbers, so a failing run can be repeated.
 private struct Sequence {
   var state: UInt64
