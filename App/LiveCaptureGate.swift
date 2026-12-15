@@ -147,18 +147,17 @@ final class LiveCaptureGate {
     return GateTime(boot: boot, nanoseconds: Int64(continuous), sleptNanoseconds: slept)
   }
 
-  /// The defaults with the user's saved entries. A saved value that is not a list of strings is
-  /// unreadable, which stops every stream while the defaults still apply.
+  /// The defaults with the user's saved entries. A saved value that is not a list of strings, or
+  /// that holds an entry that is not a well-formed name, is unreadable, which stops every stream
+  /// while the defaults still apply.
   private func currentExclusions() -> Reading<ExclusionList> {
     let entries = ExclusionList.savedEntries(defaults.object(forKey: Self.exclusionsKey))
     if entries != exclusionEntries {
-      if case .known(let list) = entries {
-        exclusions = .known(ExclusionList(adding: list))
-      } else {
-        exclusions = .unreadable
-      }
+      // A list with an entry that is not a well-formed name is unreadable too.
+      exclusions =
+        if case .known(let list) = entries { ExclusionList.adding(list) } else { .unreadable }
       exclusionEntries = entries
-      let invalid = entries == .unreadable
+      let invalid = exclusions == .unreadable
       if exclusionsInvalid != invalid { exclusionsInvalid = invalid }
     }
     return exclusions
