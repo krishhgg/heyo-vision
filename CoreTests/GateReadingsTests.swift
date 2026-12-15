@@ -110,7 +110,7 @@ extension GateReadings {
     _ reason: CaptureGap.Reason?, _ conditions: LiveConditions = live(), at time: GateTime,
     sourceLocation: SourceLocation = #_sourceLocation
   ) {
-    let decision = decide(conditions, at: time)
+    let decision = decide(conditions, at: time).answer
     #expect(decision.shared == reason, sourceLocation: sourceLocation)
     #expect(decision.allowsAll == (reason == nil), sourceLocation: sourceLocation)
   }
@@ -121,7 +121,7 @@ extension GateReadings {
     _ reason: CaptureGap.Reason?, _ conditions: LiveConditions = live(),
     clockFailedAt continuous: UInt64, sourceLocation: SourceLocation = #_sourceLocation
   ) {
-    let decision = decide(conditions, clockFailedAt: continuous)
+    let decision = decide(conditions, clockFailedAt: continuous).answer
     #expect(decision.shared == reason, sourceLocation: sourceLocation)
     #expect(decision.allowsAll == (reason == nil), sourceLocation: sourceLocation)
   }
@@ -140,7 +140,7 @@ extension GateReadings {
     _ reason: CaptureGap.Reason, at time: GateTime,
     sourceLocation: SourceLocation = #_sourceLocation
   ) {
-    let decision = decide(live(), at: time)
+    let decision = decide(live(), at: time).answer
     #expect(decision.shared == nil, sourceLocation: sourceLocation)
     #expect(decision.stops == granted.mapValues { _ in reason }, sourceLocation: sourceLocation)
   }
@@ -370,7 +370,7 @@ struct GateReadingsTests {
       $0.accessibilityTrusted = false
       $0.frontmostApp = .known(browser)
     }
-    let decision = readings.decide(revoked, at: ms(10))
+    let decision = readings.decide(revoked, at: ms(10)).answer
     #expect(
       decision.stops
         == Dictionary(uniqueKeysWithValues: CaptureStream.allCases.map { ($0, .permissionMissing) })
@@ -721,7 +721,7 @@ struct GateReadingsTests {
     var revoked = granted
     revoked[.screen] = .permissionMissing
     readings.poll(revoked, at: ms(5_010))
-    let decision = readings.decide(live(), at: ms(5_011))
+    let decision = readings.decide(live(), at: ms(5_011)).answer
     #expect(decision.stops == [.screen: .permissionMissing])
   }
 
@@ -1386,7 +1386,7 @@ struct GateReadingsTests {
     for now in stride(from: Int64(50), through: 2 * maximumAge, by: 1) {
       if readsKeepGoing && now % interval == 0 { readings.read(passwordField, at: ms(now)) }
       if readings.sessionIsDue(at: ms(now)) { readings.recordSession(unlocked, at: ms(now)) }
-      if readings.decide(live(), at: ms(now)).allowsAll { lastAllowed = now }
+      if readings.decide(live(), at: ms(now)).answer.allowsAll { lastAllowed = now }
     }
     #expect(lastAllowed < maximumAge)
     if readsKeepGoing { #expect(lastAllowed < interval) }
