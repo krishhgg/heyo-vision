@@ -13,8 +13,19 @@ enum Main {
         FileHandle.standardError.write(Data("evidence must lie beneath .local/verify/\n".utf8))
         exit(2)
       }
+      // The run makes its evidence file before anything else and only where nothing is, so an
+      // earlier record at the path can never stand in for this run's.
+      let file = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+      guard file >= 0 else {
+        let reason =
+          errno == EEXIST
+          ? "a file is already at the evidence path" : "cannot make the evidence file"
+        FileHandle.standardError.write(Data("\(reason)\n".utf8))
+        exit(2)
+      }
+      let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
       runWithoutWindows {
-        await verify(writingTo: path, run: run, fixture: fixture, screenLock: screenLock)
+        await verify(writingTo: handle, run: run, fixture: fixture, screenLock: screenLock)
       }
     case .evaluate(let options):
       exit(evaluate(options))

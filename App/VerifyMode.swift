@@ -4,9 +4,10 @@ import Core
 /// The verify launch mode, started through `open`. It reads each permission in this fresh
 /// process, tests each granted capability unless this is the screen lock step, and writes the
 /// evidence file with the run identifier. A capability that is not granted is not used, because
-/// using it could make macOS ask. `path` is resolved and lies beneath `.local/verify/`.
+/// using it could make macOS ask. `file` is the empty evidence file the launch made beneath
+/// `.local/verify/`.
 @MainActor func verify(
-  writingTo path: String, run: String, fixture: Fixture?, screenLock: Bool
+  writingTo file: FileHandle, run: String, fixture: Fixture?, screenLock: Bool
 ) async -> Int32 {
   let capabilities = fixture.map(FixtureCapability.all) ?? systemCapabilities()
   let screenIsLocked: () -> Bool?
@@ -35,7 +36,8 @@ import Core
     run: run, os: .current, app: .current, permissions: permissions, capabilities: results)
   if screenLock { evidence.screenLock = await checkScreenLock(screenIsLocked) }
   do {
-    try Evidence.encoder.encode(evidence).write(to: URL(fileURLWithPath: path), options: .atomic)
+    try file.write(contentsOf: Evidence.encoder.encode(evidence))
+    try file.close()
   } catch {
     return 2
   }

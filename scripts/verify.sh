@@ -34,6 +34,8 @@ APP=$(cd "$APP" && pwd)
 EXEC="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$PLIST")"
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$PLIST")
 command -v lsof >/dev/null || { echo "verify needs lsof to watch the app's sockets" >&2; exit 2; }
+# The command that lists a process's files. Only the fixture's lsof check replaces it.
+LSOF=lsof
 command -v uuidgen >/dev/null || { echo "verify needs uuidgen to name each run" >&2; exit 2; }
 
 # Every file the script and the app write goes beneath .local/verify/, which git ignores. The
@@ -111,21 +113,41 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 WORK=$(mktemp -d "$VERIFY/work-XXXXXX") || { echo "cannot make a folder in $VERIFY" >&2; exit 2; }
 
-# Lists the internet sockets of process $1 every 0.1 s until it exits, and appends to file $2 the
-# address of each: the remote end of a connected socket, or the local end of one without a peer,
-# which can still send. Fails if the process is gone or file $3, the evidence, exists at the first
-# look.
+# Looks once at the open files of process $1, leaving out mapped program files, and prints the
+# address of each internet socket: the remote end of a connected socket, or the local end of one
+# without a peer, which can still send. Every process has a working folder, so a look that lists
+# no file at all did not work. Returns 1 when the process has exited, and 2 when it is alive and
+# lsof cannot list its files. lsof's own messages go to standard error.
+look_at_sockets() {
+  local files status=0 state
+  files=$("$LSOF" -nP -a -p "$1" -d '^txt' -F tn) || status=$?
+  if ! grep -q '^f' <<<"$files"; then
+    state=$(ps -o stat= -p "$1") || return 1
+    [[ $state != Z* ]] || return 1
+    echo "lsof exited with status $status and listed no file of pid $1," \
+      "so its network contact is unknown" >&2
+    return 2
+  fi
+  awk '/^f/ { inet = 0 } /^tIPv[46]$/ { inet = 1 }
+    inet && /^n/ { name = substr($0, 2); sub(/.*->/, "", name); print name }' <<<"$files"
+}
+
+# Lists the internet sockets of process $1 every 0.1 s until it exits, and appends the address of
+# each to file $2. Fails if the process is gone, if a look does not work while it is alive, or if
+# file $3, the evidence, already holds anything at the first look.
 watch_sockets() {
-  local start=$SECONDS looks=0
+  local start=$SECONDS looks=0 status
   : >"$2" || return 2
   [[ $1 =~ ^[0-9]+$ ]] || { echo "no pid to watch" >&2; return 2; }
   while kill -0 "$1" 2>/dev/null; do
-    if [ "$looks" -eq 0 ] && [ -e "$3" ]; then
+    if [ "$looks" -eq 0 ] && [ -s "$3" ]; then
       echo "the app finished before the first look at its sockets" >&2
       return 2
     fi
-    lsof -nP -a -p "$1" -i -F n 2>/dev/null | sed -n -e 's/^n.*->//p' -e t -e 's/^n//p' >>"$2" ||
-      true
+    status=0
+    look_at_sockets "$1" >>"$2" || status=$?
+    [ "$status" -ne 1 ] || break
+    [ "$status" -eq 0 ] || return 2
     looks=$((looks + 1))
     if [ $((SECONDS - start)) -gt 90 ]; then
       kill "$1" 2>/dev/null || true
@@ -242,8 +264,8 @@ check_watcher() {
 }
 
 # Shows that the evaluation refuses evidence from another run and evidence it has judged before,
-# and that both modes refuse a path outside .local/verify/, also one that leads out through a
-# symlink.
+# that both modes refuse a path outside .local/verify/, also one that leads out through a
+# symlink, and that the verify mode refuses a path where a file already is and leaves that file.
 check_refusals() {
   local granted=$WORK/granted outside status=0
   local outside_error="evidence and hosts must lie beneath .local/verify/ in a checkout"
@@ -265,6 +287,30 @@ check_refusals() {
     status=1
   fi
   rm -rf "$outside"
+  cp "$granted/written.json" "$WORK/reused.json" || return 1
+  check reused 2 "a file is already at the evidence path" "$EXEC" --verify "$WORK/reused.json" \
+    --run "$(cat "$granted/run")" --fixture silent || status=1
+  cmp -s "$granted/written.json" "$WORK/reused.json" ||
+    { echo "reused: the app changed the earlier evidence" >&2; status=1; }
+  return "$status"
+}
+
+# Shows that a look at the sockets that does not work stops the run while the process is alive. A
+# stand-in for lsof lists no file, as lsof does for a process it may not inspect.
+check_unobserved() {
+  local helper status=0
+  printf '#!/bin/sh\necho "lsof: cannot inspect the process" >&2\nexit 1\n' >"$WORK/lsof" ||
+    return 1
+  chmod +x "$WORK/lsof" || return 1
+  sleep 5 9>&- &
+  helper=$!
+  LSOF=$WORK/lsof
+  check unobserved 2 \
+    "lsof exited with status 1 and listed no file of pid $helper, so its network contact is unknown" \
+    watch_sockets "$helper" "$WORK/unobserved.txt" "$WORK/none" || status=1
+  LSOF=lsof
+  kill "$helper" 2>/dev/null || true
+  wait "$helper" 2>/dev/null || true
   return "$status"
 }
 
@@ -281,6 +327,7 @@ case $MODE in
     check silent 2 "granted: the app wrote no evidence" run_step granted silent || keep 1
     check_refusals || keep 1
     check_watcher || keep 1
+    check_unobserved || keep 1
     ;;
   scenario)
     [ -t 0 ] || { echo "the scenario asks questions, so it needs a terminal" >&2; exit 2; }
