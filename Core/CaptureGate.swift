@@ -22,10 +22,28 @@ public enum Reading<Value: Equatable & Sendable>: Equatable, Sendable {
 }
 
 extension Reading where Value == String {
-  /// A blank bundle ID reads as unreadable, because no exclusion can name it.
+  /// A malformed bundle ID reads as unreadable. A blank one cannot be named by any exclusion, and a
+  /// bundle ID never holds whitespace, so one with whitespace at either end is malformed too.
   var checkedBundleID: Reading<String> {
-    if case .known(let id) = self, id.allSatisfy(\.isWhitespace) { return .unreadable }
+    if case .known(let id) = self, !id.isWellFormedName { return .unreadable }
     return self
+  }
+}
+
+extension Reading where Value == FocusedElement? {
+  /// A malformed element reads as unreadable, whoever made it.
+  var checkedElement: Reading<FocusedElement?> {
+    if case .known(let element?) = self, !element.isWellFormed { return .unreadable }
+    return self
+  }
+}
+
+extension String {
+  /// Whether the string is not blank and has no whitespace at either end. Bundle IDs, roles and
+  /// subroles never do.
+  var isWellFormedName: Bool {
+    guard let first, let last else { return false }
+    return !first.isWhitespace && !last.isWhitespace
   }
 }
 
@@ -43,17 +61,32 @@ public enum AttributeRead: Equatable, Sendable {
   case failed
 }
 
-/// The role and subrole of the focused Accessibility element. The app reads nothing else from it.
+/// The role and subrole of the focused Accessibility element, and the app that owns it. The app
+/// reads nothing else from the element.
+///
+/// Outside `Core` the only way to make one is `reading(role:subrole:owner:)`, which refuses a
+/// malformed element, and the properties cannot change. The gate checks every element again.
 public struct FocusedElement: Equatable, Sendable {
   public static let secureTextField = "AXSecureTextField"
 
   /// Every Accessibility element has a role, so a reading without one is malformed.
-  public var role: String
-  public var subrole: String?
+  public let role: String
+  public let subrole: String?
+  /// The bundle ID of the app whose process owns the element. It can differ from the frontmost
+  /// app, as for a floating panel.
+  public let owner: String
 
-  public init(role: String, subrole: String?) {
+  /// Makes an element without any check. `reading(role:subrole:owner:)` is the checked way.
+  init(role: String, subrole: String?, owner: String) {
     self.role = role
     self.subrole = subrole
+    self.owner = owner
+  }
+
+  /// A role that is not blank, a subrole that is absent or not blank, and an owner that is not
+  /// blank, none of them with whitespace at either end.
+  var isWellFormed: Bool {
+    role.isWellFormedName && (subrole?.isWellFormedName ?? true) && owner.isWellFormedName
   }
 
   /// A password field has the subrole `AXSecureTextField`. The role is checked too, so an app
@@ -62,24 +95,24 @@ public struct FocusedElement: Equatable, Sendable {
     subrole == Self.secureTextField || role == Self.secureTextField
   }
 
-  /// Turns what the role and subrole reads returned into a reading of the focused element.
+  /// Turns what the role and subrole reads returned, and the bundle ID of the app that owns the
+  /// element, into a reading of the focused element. `owner` is nil when it could not be found.
   ///
-  /// The role must be a string that is not blank. The subrole may be absent, and when it is there
-  /// it must be a string that is not blank. Anything else is malformed and reads as unreadable,
-  /// which stops capture as a fault.
-  public static func reading(role: AttributeRead, subrole: AttributeRead)
+  /// The role must be a string. The subrole may be absent, and when it is there it must be a
+  /// string. Each string, and the owner, must not be blank or have whitespace at either end.
+  /// Anything else is malformed and reads as unreadable, which stops capture as a fault.
+  public static func reading(role: AttributeRead, subrole: AttributeRead, owner: String?)
     -> Reading<FocusedElement?>
   {
     if role == .permissionMissing || subrole == .permissionMissing { return .permissionMissing }
-    guard case .string(let role) = role, !role.allSatisfy(\.isWhitespace) else {
-      return .unreadable
-    }
+    guard case .string(let role) = role, let owner else { return .unreadable }
+    let element: FocusedElement
     switch subrole {
-    case .absent: return .known(FocusedElement(role: role, subrole: nil))
-    case .string(let subrole) where !subrole.allSatisfy(\.isWhitespace):
-      return .known(FocusedElement(role: role, subrole: subrole))
+    case .absent: element = FocusedElement(role: role, subrole: nil, owner: owner)
+    case .string(let subrole): element = FocusedElement(role: role, subrole: subrole, owner: owner)
     default: return .unreadable
     }
+    return element.isWellFormed ? .known(element) : .unreadable
   }
 }
 
@@ -103,10 +136,12 @@ public enum StreamAvailability: Equatable, Sendable {
 /// What the capture gate knows at one moment. Every reading starts unconfirmed and every stream
 /// starts with no availability, so a condition that nobody filled in stops capture.
 public struct CaptureConditions: Equatable, Sendable {
-  /// The frontmost app's bundle ID. No frontmost app, an app without a bundle ID and a blank ID
-  /// are all unreadable.
+  /// The frontmost app's bundle ID. No frontmost app, an app without a bundle ID, and an ID that
+  /// is blank or has whitespace at either end are all unreadable.
   public var frontmostApp: Reading<String>
-  public var exclusions: ExclusionList
+  /// The default exclusions apply even when this is not known, because only the user's own entries
+  /// can be unreadable.
+  public var exclusions: Reading<ExclusionList>
   public var secureInput: Reading<Bool>
   /// `.known(nil)` means that no element has focus, which is known and not a stop.
   public var focusedElement: Reading<FocusedElement?>
@@ -118,7 +153,8 @@ public struct CaptureConditions: Equatable, Sendable {
   public var asleep: Bool
 
   public init(
-    frontmostApp: Reading<String> = .unconfirmed, exclusions: ExclusionList = ExclusionList(),
+    frontmostApp: Reading<String> = .unconfirmed,
+    exclusions: Reading<ExclusionList> = .unconfirmed,
     secureInput: Reading<Bool> = .unconfirmed,
     focusedElement: Reading<FocusedElement?> = .unconfirmed,
     screenLocked: Reading<Bool> = .unconfirmed, streams: [CaptureStream: StreamAvailability] = [:],
@@ -149,9 +185,10 @@ public struct CaptureDecision: Equatable, Sendable {
 
 public enum CaptureGate {
   /// Decides, for each stream, whether it may record. When several stops hold, the first in this
-  /// order is reported: paused, asleep, screen locked, excluded app, secure text field, secure
-  /// input, a condition unread for lack of permission, a condition whose read failed, a condition
-  /// with no current reading, and then the stream's own availability.
+  /// order is reported: paused, asleep, screen locked, an excluded app frontmost or owning the
+  /// focused element, secure text field, secure input, a condition unread for lack of permission,
+  /// a condition whose read failed, a condition with no current reading, and then the stream's own
+  /// availability.
   public static func decide(_ conditions: CaptureConditions) -> CaptureDecision {
     let shared = sharedStop(conditions)
     var stops: [CaptureStream: CaptureGap.Reason] = [:]
@@ -169,16 +206,20 @@ public enum CaptureGate {
 
   private static func sharedStop(_ conditions: CaptureConditions) -> CaptureGap.Reason? {
     let app = conditions.frontmostApp.checkedBundleID
+    let focused = conditions.focusedElement.checkedElement
+    let exclusions =
+      if case .known(let list) = conditions.exclusions { list } else { ExclusionList() }
     if conditions.paused { return .userPaused }
     if conditions.asleep { return .sleep }
     if conditions.screenLocked == .known(true) { return .screenLocked }
-    if case .known(let id) = app, conditions.exclusions.excludes(id) { return .excludedApp }
-    if case .known(let element?) = conditions.focusedElement, element.isSecureTextField {
-      return .secureTextField
+    if case .known(let id) = app, exclusions.excludes(id) { return .excludedApp }
+    if case .known(let element?) = focused, exclusions.excludes(element.owner) {
+      return .excludedApp
     }
+    if case .known(let element?) = focused, element.isSecureTextField { return .secureTextField }
     if conditions.secureInput == .known(true) { return .secureInput }
     let unread = [
-      app.unknownReason, conditions.focusedElement.unknownReason,
+      app.unknownReason, conditions.exclusions.unknownReason, focused.unknownReason,
       conditions.secureInput.unknownReason, conditions.screenLocked.unknownReason,
     ]
     let order: [CaptureGap.Reason] = [.permissionMissing, .captureFault, .unconfirmed]

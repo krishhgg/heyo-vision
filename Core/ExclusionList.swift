@@ -1,6 +1,7 @@
 import Foundation
 
-/// The apps whose being frontmost stops every stream, by bundle ID.
+/// The apps that stop every stream while one is frontmost or owns the focused element, by bundle
+/// ID.
 ///
 /// Matching ignores case. An app is also excluded when its bundle ID starts with an excluded ID
 /// followed by a dot, so a password manager's helpers, such as `com.bitwarden.desktop.helper`,

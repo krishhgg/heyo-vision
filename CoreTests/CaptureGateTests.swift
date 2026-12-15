@@ -2,10 +2,18 @@ import Testing
 
 @testable import Core
 
+let editor = "com.example.editor"
+
+extension FocusedElement {
+  /// An element owned by the editor, made without the checks in `reading`, so that a test can
+  /// also make a malformed one.
+  init(role: String, subrole: String?) { self.init(role: role, subrole: subrole, owner: editor) }
+}
+
 /// Conditions under which every stream may record.
 func clearConditions() -> CaptureConditions {
   CaptureConditions(
-    frontmostApp: .known("com.example.editor"), secureInput: .known(false),
+    frontmostApp: .known(editor), exclusions: .known(ExclusionList()), secureInput: .known(false),
     focusedElement: .known(FocusedElement(role: "AXTextArea", subrole: nil)),
     screenLocked: .known(false),
     streams: Dictionary(uniqueKeysWithValues: CaptureStream.allCases.map { ($0, .available) }))
@@ -51,6 +59,11 @@ struct CaptureGateTests {
     (conditions { $0.frontmostApp = .unreadable }, CaptureGap.Reason.captureFault),
     (conditions { $0.frontmostApp = .known("") }, .captureFault),
     (conditions { $0.frontmostApp = .known(" \t\n") }, .captureFault),
+    (conditions { $0.frontmostApp = .known(" com.apple.Passwords ") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("com.example.editor\n") }, .captureFault),
+    (conditions { $0.frontmostApp = .known("\tcom.example.editor") }, .captureFault),
+    (conditions { $0.exclusions = .unreadable }, .captureFault),
+    (conditions { $0.exclusions = .unconfirmed }, .unconfirmed),
     (conditions { $0.frontmostApp = .permissionMissing }, .permissionMissing),
     (conditions { $0.frontmostApp = .unconfirmed }, .unconfirmed),
     (conditions { $0.secureInput = .unreadable }, .captureFault),
@@ -67,6 +80,46 @@ struct CaptureGateTests {
     let decision = CaptureGate.decide(conditions)
     #expect(decision.shared == reason)
     #expect(decision.stops == everyStream(reason))
+  }
+
+  // The gate checks an element again, so one made without `reading` cannot let capture through.
+  // The properties are constants, so an element cannot change after it is checked.
+  @Test(arguments: [
+    FocusedElement(role: "", subrole: nil), FocusedElement(role: " ", subrole: nil),
+    FocusedElement(role: " AXTextField", subrole: nil),
+    FocusedElement(role: "AXTextField", subrole: ""),
+    FocusedElement(role: "AXTextField", subrole: " "),
+    FocusedElement(role: "AXTextField", subrole: "AXSecureTextField\n"),
+    FocusedElement(role: "AXTextField", subrole: nil, owner: ""),
+    FocusedElement(role: "AXTextField", subrole: nil, owner: " com.example.editor"),
+  ])
+  func aMalformedElementStopsEveryStreamWhoeverMadeIt(_ element: FocusedElement) {
+    let decision = CaptureGate.decide(conditions { $0.focusedElement = .known(element) })
+    #expect(decision.stops == everyStream(.captureFault))
+  }
+
+  // A floating panel of an excluded app has focus while another app is frontmost.
+  @Test(arguments: [
+    "com.1password.1password", "com.bitwarden.desktop.helper", "COM.APPLE.PASSWORDS",
+    "com.example.vault",
+  ])
+  func anExcludedOwnerOfTheFocusedElementStopsEveryStream(_ owner: String) {
+    let decision = CaptureGate.decide(
+      conditions {
+        $0.exclusions = .known(ExclusionList(adding: ["com.example.vault"]))
+        $0.focusedElement = .known(FocusedElement(role: "AXTextField", subrole: nil, owner: owner))
+      })
+    #expect(decision.stops == everyStream(.excludedApp))
+  }
+
+  // The user's own entries cannot be read, but the defaults still apply.
+  @Test func theDefaultExclusionsApplyWhenTheUsersCannotBeRead() {
+    let decision = CaptureGate.decide(
+      conditions {
+        $0.exclusions = .unreadable
+        $0.frontmostApp = .known("com.apple.Passwords")
+      })
+    #expect(decision.stops == everyStream(.excludedApp))
   }
 
   @Test func noFocusedElementIsKnownAndNotAStop() {
@@ -161,7 +214,7 @@ struct CaptureGateTests {
     let decision = CaptureGate.decide(
       conditions {
         $0.frontmostApp = .known("com.example.Vault")
-        $0.exclusions = ExclusionList(adding: ["com.example.vault"])
+        $0.exclusions = .known(ExclusionList(adding: ["com.example.vault"]))
       })
     #expect(decision.stops == everyStream(.excludedApp))
   }
@@ -169,13 +222,14 @@ struct CaptureGateTests {
 
 struct FocusedElementReadingTests {
   @Test func aRoleWithAnAbsentSubroleIsKnown() {
-    let reading = FocusedElement.reading(role: .string("AXTextField"), subrole: .absent)
+    let reading = FocusedElement.reading(
+      role: .string("AXTextField"), subrole: .absent, owner: editor)
     #expect(reading == .known(FocusedElement(role: "AXTextField", subrole: nil)))
   }
 
   @Test func aRoleAndASubroleAreKnown() {
     let reading = FocusedElement.reading(
-      role: .string("AXTextField"), subrole: .string("AXSecureTextField"))
+      role: .string("AXTextField"), subrole: .string("AXSecureTextField"), owner: editor)
     #expect(reading == .known(passwordField))
     #expect(
       CaptureGate.decide(conditions { $0.focusedElement = reading }).shared == .secureTextField)
@@ -194,19 +248,37 @@ struct FocusedElementReadingTests {
     (.string("AXTextField"), .string("")),
     (.string("AXTextField"), .string(" ")),
     (.string("AXTextField"), .failed),
+    (.string(" AXTextField"), .absent),
+    (.string("AXTextField"), .string("AXSecureTextField\n")),
   ])
   func aMalformedReadingIsAFault(role: AttributeRead, subrole: AttributeRead) {
-    let reading = FocusedElement.reading(role: role, subrole: subrole)
+    let reading = FocusedElement.reading(role: role, subrole: subrole, owner: editor)
     #expect(reading == .unreadable)
     let decision = CaptureGate.decide(conditions { $0.focusedElement = reading })
     #expect(decision.stops == everyStream(.captureFault))
   }
 
+  @Test(arguments: [nil, "", " ", "com.example.editor "])
+  func anOwnerThatIsMissingOrMalformedIsAFault(_ owner: String?) {
+    let reading = FocusedElement.reading(
+      role: .string("AXTextField"), subrole: .absent, owner: owner)
+    #expect(reading == .unreadable)
+  }
+
+  @Test func theOwnerIsKeptWithTheElement() {
+    let reading = FocusedElement.reading(
+      role: .string("AXTextField"), subrole: .absent, owner: "com.example.browser")
+    #expect(
+      reading
+        == .known(FocusedElement(role: "AXTextField", subrole: nil, owner: "com.example.browser")))
+  }
+
   @Test func missingAccessibilityOnEitherReadIsAMissingPermission() {
     #expect(
-      FocusedElement.reading(role: .permissionMissing, subrole: .absent) == .permissionMissing)
+      FocusedElement.reading(role: .permissionMissing, subrole: .absent, owner: editor)
+        == .permissionMissing)
     #expect(
-      FocusedElement.reading(role: .string("AXTextField"), subrole: .permissionMissing)
+      FocusedElement.reading(role: .string("AXTextField"), subrole: .permissionMissing, owner: nil)
         == .permissionMissing)
   }
 }
