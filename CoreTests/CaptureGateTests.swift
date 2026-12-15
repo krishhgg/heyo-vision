@@ -1,0 +1,195 @@
+import Testing
+
+@testable import Core
+
+/// Conditions under which every stream may record.
+func clearConditions() -> CaptureConditions {
+  CaptureConditions(
+    frontmostApp: .known("com.example.editor"), secureInput: .known(false),
+    focusedElement: .known(FocusedElement(role: "AXTextArea", subrole: nil)),
+    streams: Dictionary(uniqueKeysWithValues: CaptureStream.allCases.map { ($0, .available) }))
+}
+
+/// Clear conditions with one change.
+func conditions(_ change: (inout CaptureConditions) -> Void) -> CaptureConditions {
+  var conditions = clearConditions()
+  change(&conditions)
+  return conditions
+}
+
+let passwordField = FocusedElement(role: "AXTextField", subrole: "AXSecureTextField")
+
+func everyStream(_ reason: CaptureGap.Reason) -> [CaptureStream: CaptureGap.Reason] {
+  Dictionary(uniqueKeysWithValues: CaptureStream.allCases.map { ($0, reason) })
+}
+
+struct CaptureGateTests {
+  @Test func clearConditionsAllowEveryStream() {
+    let decision = CaptureGate.decide(clearConditions())
+    #expect(decision.allowsAll)
+    #expect(decision.shared == nil)
+    #expect(CaptureStream.allCases.allSatisfy(decision.allows))
+  }
+
+  // The four stops of capture rule 5, then sleep and a locked screen.
+  @Test(arguments: [
+    (conditions { $0.frontmostApp = .known("com.apple.Passwords") }, CaptureGap.Reason.excludedApp),
+    (conditions { $0.secureInput = .known(true) }, .secureInput),
+    (conditions { $0.focusedElement = .known(passwordField) }, .secureTextField),
+    (conditions { $0.paused = true }, .userPaused),
+    (conditions { $0.asleep = true }, .sleep),
+    (conditions { $0.screenLocked = true }, .screenLocked),
+  ])
+  func sharedStopsStopEveryStream(_ conditions: CaptureConditions, reason: CaptureGap.Reason) {
+    let decision = CaptureGate.decide(conditions)
+    #expect(decision.shared == reason)
+    #expect(decision.stops == everyStream(reason))
+  }
+
+  @Test(arguments: [
+    (conditions { $0.frontmostApp = .unreadable }, CaptureGap.Reason.captureFault),
+    (conditions { $0.frontmostApp = .permissionMissing }, .permissionMissing),
+    (conditions { $0.secureInput = .unreadable }, .captureFault),
+    (conditions { $0.focusedElement = .permissionMissing }, .permissionMissing),
+    (conditions { $0.focusedElement = .unreadable }, .captureFault),
+    (CaptureConditions(), .captureFault),
+  ])
+  func anUnreadConditionStopsEveryStream(_ conditions: CaptureConditions, reason: CaptureGap.Reason)
+  {
+    let decision = CaptureGate.decide(conditions)
+    #expect(decision.shared == reason)
+    #expect(decision.stops == everyStream(reason))
+  }
+
+  @Test func noFocusedElementIsKnownAndNotAStop() {
+    #expect(CaptureGate.decide(conditions { $0.focusedElement = .known(nil) }).allowsAll)
+  }
+
+  @Test func streamStopsStopOnlyTheirStream() {
+    let decision = CaptureGate.decide(
+      conditions {
+        $0.streams[.gaze] = .cameraInUse
+        $0.streams[.screen] = .permissionMissing
+        $0.streams[.input] = .faulted
+      })
+    #expect(decision.shared == nil)
+    #expect(
+      decision.stops == [.gaze: .cameraInUse, .screen: .permissionMissing, .input: .captureFault])
+    #expect(decision.allows(.focusedElement))
+  }
+
+  @Test func aStreamWithNoAvailabilityStops() {
+    let decision = CaptureGate.decide(conditions { $0.streams[.screen] = nil })
+    #expect(decision.stops == [.screen: .captureFault])
+  }
+
+  @Test(arguments: [
+    (FocusedElement(role: "AXTextField", subrole: "AXSecureTextField"), true),
+    (FocusedElement(role: nil, subrole: "AXSecureTextField"), true),
+    (FocusedElement(role: "AXSecureTextField", subrole: nil), true),
+    (FocusedElement(role: "AXTextField", subrole: nil), false),
+    (FocusedElement(role: "AXTextField", subrole: "AXSearchField"), false),
+    (FocusedElement(role: nil, subrole: nil), false),
+  ])
+  func findsASecureTextFieldByRoleAndSubrole(_ element: FocusedElement, secure: Bool) {
+    let decision = CaptureGate.decide(conditions { $0.focusedElement = .known(element) })
+    #expect(decision.shared == (secure ? .secureTextField : nil))
+  }
+
+  // Each step removes the stop reported before it, so the next one in the order shows.
+  @Test func reportsTheFirstStopInTheFixedOrder() {
+    var current = conditions {
+      $0.paused = true
+      $0.asleep = true
+      $0.screenLocked = true
+      $0.frontmostApp = .known("com.apple.keychainaccess")
+      $0.focusedElement = .known(passwordField)
+      $0.secureInput = .known(true)
+      $0.streams[.gaze] = .cameraInUse
+    }
+    let steps: [(CaptureGap.Reason?, (inout CaptureConditions) -> Void)] = [
+      (.userPaused, { $0.paused = false }),
+      (.sleep, { $0.asleep = false }),
+      (.screenLocked, { $0.screenLocked = false }),
+      (.excludedApp, { $0.frontmostApp = .known("com.example.editor") }),
+      (.secureTextField, { $0.focusedElement = .permissionMissing }),
+      (.secureInput, { $0.secureInput = .unreadable }),
+      (.permissionMissing, { $0.focusedElement = .known(nil) }),
+      (.captureFault, { $0.secureInput = .known(false) }),
+      (nil, { _ in }),
+    ]
+    for (expected, removeIt) in steps {
+      let decision = CaptureGate.decide(current)
+      #expect(decision.shared == expected)
+      #expect(decision.stops[.gaze] == expected ?? .cameraInUse)
+      #expect(decision.stops[.input] == expected)
+      removeIt(&current)
+    }
+  }
+
+  @Test func aKnownStopOutranksAnUnreadCondition() {
+    let excluded = conditions {
+      $0.frontmostApp = .known("com.apple.Passwords")
+      $0.focusedElement = .unreadable
+    }
+    #expect(CaptureGate.decide(excluded).shared == .excludedApp)
+    let secureField = conditions {
+      $0.focusedElement = .known(passwordField)
+      $0.frontmostApp = .permissionMissing
+    }
+    #expect(CaptureGate.decide(secureField).shared == .secureTextField)
+  }
+
+  @Test func aUserExclusionStopsEveryStream() {
+    let decision = CaptureGate.decide(
+      conditions {
+        $0.frontmostApp = .known("com.example.Vault")
+        $0.exclusions = ExclusionList(adding: ["com.example.vault"])
+      })
+    #expect(decision.stops == everyStream(.excludedApp))
+  }
+}
+
+struct ExclusionListTests {
+  private let list = ExclusionList()
+
+  @Test func coversTheAppleAppsTheRulesName() {
+    #expect(list.excludes("com.apple.Passwords"))
+    #expect(list.excludes("com.apple.keychainaccess"))
+    #expect(list.excludes("com.apple.notificationcenterui"))
+    #expect(!list.excludes("com.apple.Safari"))
+    #expect(!list.excludes("com.apple"))
+  }
+
+  @Test func ignoresCase() {
+    #expect(list.excludes("COM.APPLE.PASSWORDS"))
+    #expect(list.excludes("com.1Password.1Password"))
+  }
+
+  @Test func coversHelperProcessesOfAnExcludedApp() {
+    #expect(list.excludes("com.apple.Passwords.MenuBarExtra"))
+    #expect(list.excludes("com.bitwarden.desktop.helper"))
+    #expect(list.excludes("com.bitwarden.desktop.helper.renderer"))
+  }
+
+  @Test func matchesOnlyWholeParts() {
+    let custom = ExclusionList(adding: ["com.example.app"])
+    #expect(custom.excludes("com.example.app"))
+    #expect(custom.excludes("com.example.app.helper"))
+    #expect(!custom.excludes("com.example.application"))
+    #expect(!custom.excludes("com.example"))
+    #expect(!custom.excludes("org.com.example.app"))
+  }
+
+  @Test func trimsUserEntriesAndIgnoresBlankOnes() {
+    let custom = ExclusionList(adding: ["  com.example.app\n", "", "   "])
+    #expect(custom.excludes("com.example.app"))
+    #expect(!custom.excludes(""))
+    #expect(!custom.excludes("com.example.other"))
+  }
+
+  @Test func defaultsAreDistinctWhateverTheirCase() {
+    let lowered = ExclusionList.defaults.map { $0.lowercased() }
+    #expect(Set(lowered).count == lowered.count)
+  }
+}
