@@ -80,15 +80,6 @@ public struct ExclusionList: Equatable, Sendable {
     return .known(ExclusionList(ids: ids))
   }
 
-  /// The user's entries from the value saved for them. No saved value means no entries. A value
-  /// that is not a list of strings is unreadable, so a damaged setting stops capture instead of
-  /// dropping the user's own exclusions.
-  public static func savedEntries(_ value: Any?) -> Reading<[String]> {
-    guard let value else { return .known([]) }
-    guard let entries = value as? [String] else { return .unreadable }
-    return .known(entries)
-  }
-
   public func excludes(_ bundleID: String) -> Bool {
     var candidate = Substring(bundleID.lowercased())
     while true {
