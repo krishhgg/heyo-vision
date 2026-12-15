@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    # The arm64 macOS 26 image. Xcode is pinned to match the development machine.
+    # Installed versions: https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.4.1.app/Contents/Developer
+      XCODEBUILD_FLAGS: >-
+        -project Heyo.xcodeproj -scheme Heyo -configuration Debug
+        -destination platform=macOS -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+    steps:
+      - uses: actions/checkout@v7
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
+      - name: Install XcodeGen
+        run: brew install xcodegen && xcodegen --version
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build without signing
+        run: xcodebuild $XCODEBUILD_FLAGS build-for-testing
+      - name: Unit tests
+        run: xcodebuild $XCODEBUILD_FLAGS test-without-building
+      - name: Lint
+        run: swift format lint --strict --recursive --parallel Core ModelClient App CoreTests ModelClientTests
+      - name: Privacy checks
+        run: scripts/check-privacy.sh --products build/Build/Products/Debug
+      - name: Privacy check self-test
+        run: scripts/check-privacy.sh --self-test
