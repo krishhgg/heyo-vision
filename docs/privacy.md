@@ -24,7 +24,7 @@ A capability test shows that a granted permission works, and runs only when the 
 - Accessibility: the test reads two attributes and drops both. It asks the system-wide element for `AXFocusedUIElement`, then asks the returned element for `AXRole`. Neither call reads a label or a value, and the test reads no other attribute.
 - Input Monitoring: the test makes an event tap that only listens, for modifier key changes only, and closes it. Those events carry no characters.
 
-A test starts only if a status read just before the start says granted, because using a capability without the permission can make macOS ask. The Accessibility test reads the status again before each read. While the permission screen is open it reads every status once a second, and when one of those reads finds that a running test's permission is no longer granted, the test stops and reports not tested.
+A test starts only if a status read just before the start says granted, because using a capability without the permission can make macOS ask. The Accessibility test reads the status again before each read. While the permission screen is open it reads every status once a second, and when one of those reads finds that a running test's permission is no longer granted, the test stops and reports not tested, also after the capability worked and while its session stops. A test reports its result once its session has stopped. If the session has not stopped after 3 seconds, the test reports that the capability did not stop in time, or not tested after such a read, and the session still stops the camera, the stream or the read once the system call it waits for returns.
 
 ## What the app writes to disk
 

@@ -53,13 +53,33 @@ struct CapabilityTestTests {
     test.failed(.failed(.systemError))
     #expect(test.result == .works)
   }
+
+  // A revocation after a delivery, or while the session stops, still ends the test as not tested.
+  @Test(arguments: [SessionStop.stopped, .failed(code: -3808), nil])
+  func aCancellationWinsOverTheStopAndTheResult(_ stop: SessionStop?) {
+    #expect(CapabilityTest.reported(.works, stop: stop, cancelled: true) == .notTested)
+  }
+
+  @Test func aStopThatDidNotFinishFailsTheTest() {
+    #expect(CapabilityTest.reported(.works, stop: nil, cancelled: false) == .failed(.didNotStop))
+  }
+
+  @Test func aFailedStopFailsTheTestWithItsCode() {
+    let reported = CapabilityTest.reported(.works, stop: .failed(code: -3808), cancelled: false)
+    #expect(reported == .failed(.systemError, code: -3808))
+  }
+
+  @Test func aSessionThatStoppedKeepsTheRecordedResult() {
+    let reported = CapabilityTest.reported(.failed(.timedOut), stop: .stopped, cancelled: false)
+    #expect(reported == .failed(.timedOut))
+  }
 }
 
 struct SessionLifecycleTests {
   @Test func aStopBeforeTheStartKeepsTheSessionOff() {
     var session = SessionLifecycle()
-    let stopNow = session.stop()
-    #expect(!stopNow)
+    let stop = session.stop()
+    #expect(stop == .nothingToStop)
     let mayStart = session.mayStart()
     #expect(!mayStart)
   }
@@ -70,12 +90,12 @@ struct SessionLifecycleTests {
     var session = SessionLifecycle()
     let mayStart = session.mayStart()
     #expect(mayStart)
-    let stopNow = session.stop()
-    #expect(!stopNow)
+    let stop = session.stop()
+    #expect(stop == .startUnderWay)
     let stopAfterStart = session.started()
     #expect(stopAfterStart)
     let stopAgain = session.stop()
-    #expect(!stopAgain)
+    #expect(stopAgain == .nothingToStop)
   }
 
   @Test func aStopAfterTheStartStopsTheSessionOnce() {
@@ -84,19 +104,58 @@ struct SessionLifecycleTests {
     #expect(mayStart)
     let stopAfterStart = session.started()
     #expect(!stopAfterStart)
-    let stopNow = session.stop()
-    #expect(stopNow)
+    let stop = session.stop()
+    #expect(stop == .stopNow)
     let stopAgain = session.stop()
-    #expect(!stopAgain)
+    #expect(stopAgain == .nothingToStop)
   }
 
-  // A start that throws never ran, so no stop is made and none can be reported as a failure.
+  // A start that throws never ran, so the stop leaves it to the start, which stops nothing, and no
+  // stop can be reported as a failure.
   @Test func aStartThatFailedNeedsNoStop() {
     var session = SessionLifecycle()
     let mayStart = session.mayStart()
     #expect(mayStart)
-    let stopNow = session.stop()
-    #expect(!stopNow)
+    let stop = session.stop()
+    #expect(stop == .startUnderWay)
+  }
+
+  @Test func aSessionThatStoppedOnItsOwnNeedsNoStop() {
+    var session = SessionLifecycle()
+    _ = session.mayStart()
+    _ = session.started()
+    session.stoppedOnItsOwn()
+    let stop = session.stop()
+    #expect(stop == .nothingToStop)
+  }
+
+  // The stream reports an error while it starts, after a stop came. The start then stops nothing.
+  @Test func aSessionThatStoppedOnItsOwnWhileStartingIsNotStopped() {
+    var session = SessionLifecycle()
+    _ = session.mayStart()
+    _ = session.stop()
+    session.stoppedOnItsOwn()
+    let stopAfterStart = session.started()
+    #expect(!stopAfterStart)
+  }
+
+  @Test func aFailedStopIsReported() {
+    var session = SessionLifecycle()
+    _ = session.mayStart()
+    _ = session.started()
+    _ = session.stop()
+    #expect(session.failedStop(code: -3808) == .failed(code: -3808))
+  }
+
+  // The stream reports an error while its stop call runs, and the stop call then fails because the
+  // stream has already stopped.
+  @Test func aFailedStopAfterTheSessionStoppedOnItsOwnIsNotReported() {
+    var session = SessionLifecycle()
+    _ = session.mayStart()
+    _ = session.started()
+    _ = session.stop()
+    session.stoppedOnItsOwn()
+    #expect(session.failedStop(code: -3808) == .stopped)
   }
 
   @Test func aSessionStartsOnlyOnce() {

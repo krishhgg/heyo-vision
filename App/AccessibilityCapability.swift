@@ -61,9 +61,9 @@ private final class TimerSession: CapabilitySession, @unchecked Sendable {
   private let timer: any DispatchSourceTimer
   init(timer: any DispatchSourceTimer) { self.timer = timer }
   /// Returns after a read under way has finished, because the cancel handler runs only then.
-  func stop() async {
+  func stop() async -> SessionStop {
     await withCheckedContinuation { done in
-      timer.setCancelHandler { done.resume() }
+      timer.setCancelHandler { done.resume(returning: .stopped) }
       timer.cancel()
     }
   }

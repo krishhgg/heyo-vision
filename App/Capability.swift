@@ -24,8 +24,9 @@ protocol Capability: Sendable {
 }
 
 protocol CapabilitySession: Sendable {
-  /// Stops the capability and returns once it has stopped, including a start still under way.
-  func stop() async
+  /// Stops the capability and returns once it has stopped, including a start still under way, with
+  /// the error code of a system stop call that failed.
+  func stop() async -> SessionStop
 }
 
 extension Capability {
@@ -33,19 +34,44 @@ extension Capability {
   /// waits for its first delivery. A failure does not end the wait, because a camera or a read can
   /// fail once before it works, so at the timeout the last failure is the result, or `timedOut` if
   /// there was none. Cancelling the task, which the permission screen does when the status no
-  /// longer reads as granted, ends the test as not tested. The result is returned only after the
-  /// session has stopped.
-  func test(timeout seconds: Double = 5) async -> CapabilityResult {
+  /// longer reads as granted, ends the test as not tested whenever it comes before the result is
+  /// returned. Otherwise a stop that failed, or one still under way after `stopDeadline` seconds,
+  /// fails the test, and a stop still under way goes on to stop what the session started. The
+  /// result is returned once the stop has returned or the deadline has passed.
+  func test(
+    timeout seconds: Double = 5, stopDeadline: Double = CapabilityTest.stopDeadline
+  ) async -> CapabilityResult {
     let outcome = FirstDelivery(CapabilityTest(status: status()))
-    guard outcome.mayStart else { return .notTested }
-    let session = start { outcome.record($0) }
-    let result = await withTaskCancellationHandler {
-      await outcome.wait(seconds: seconds)
+    let (recorded, stop): (CapabilityResult, SessionStop?) = await withTaskCancellationHandler {
+      guard outcome.mayStart else { return (.notTested, .stopped) }
+      let session = start { outcome.record($0) }
+      let recorded = await outcome.wait(seconds: seconds)
+      return (recorded, await Deadline.value(within: stopDeadline) { await session.stop() })
     } onCancel: {
       outcome.record(.permissionMissing)
     }
-    await session.stop()
-    return result
+    return CapabilityTest.reported(recorded, stop: stop, cancelled: Task.isCancelled)
+  }
+}
+
+/// Runs `work` in a task of its own and hands its value to the waiter, or nil once a deadline has
+/// passed. Work still running then goes on, and its value is dropped.
+private final class Deadline<Value: Sendable>: Sendable {
+  private let waiter = Mutex<CheckedContinuation<Value?, Never>?>(nil)
+
+  static func value(
+    within seconds: Double, of work: @escaping @Sendable () async -> Value
+  ) async -> Value? {
+    let deadline = Deadline()
+    return await withCheckedContinuation { continuation in
+      deadline.waiter.withLock { $0 = continuation }
+      Task { deadline.end(await work()) }
+      DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { deadline.end(nil) }
+    }
+  }
+
+  private func end(_ value: Value?) {
+    waiter.withLock { $0.take() }?.resume(returning: value)
   }
 }
 

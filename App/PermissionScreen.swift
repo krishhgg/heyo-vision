@@ -130,6 +130,8 @@ extension CapabilityResult {
     case .works: "Test passed."
     case .notTested: "Not tested, because the permission is not granted."
     case .unavailable: "Not tested, because this Mac has no such device."
+    case .failed where failure == .didNotStop:
+      "Test failed, because the capability did not stop within \(Int(CapabilityTest.stopDeadline)) seconds."
     case .failed:
       "Test failed: \(failure?.rawValue ?? "unknown")" + (code.map { ", code \($0)." } ?? ".")
     }

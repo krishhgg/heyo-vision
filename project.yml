@@ -68,11 +68,12 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).coretests
         GENERATE_INFOPLIST_FILE: YES
-  # Compiles the store's sources directly, with no host app, so the tests never launch the app.
+  # Compiles the store's sources and the capability test directly, with no host app, so the tests
+  # never launch the app.
   AppTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [App/Store, AppTests]
+    sources: [App/Store, App/Capability.swift, AppTests]
     dependencies:
       - target: Core
     settings:

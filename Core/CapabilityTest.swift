@@ -29,6 +29,33 @@ public struct CapabilityTest: Sendable {
   private mutating func end(_ value: CapabilityResult) {
     if result == nil { result = value }
   }
+
+  /// How long a test waits for its session's stop, in seconds.
+  public static let stopDeadline: Double = 3
+
+  /// The result a test reports once its session's stop has returned, or with `stop` nil once
+  /// `stopDeadline` has passed. A cancellation wins, because the permission screen cancels a test
+  /// whose permission no longer reads as granted, also after a delivery or during the stop. Then a
+  /// stop that failed or did not finish wins, because the capability may still run. Otherwise the
+  /// recorded result stands.
+  public static func reported(
+    _ recorded: CapabilityResult, stop: SessionStop?, cancelled: Bool
+  ) -> CapabilityResult {
+    if cancelled { return .notTested }
+    switch stop {
+    case nil: return .failed(.didNotStop)
+    case .failed(let code): return .failed(.systemError, code: code)
+    case .stopped: return recorded
+    }
+  }
+}
+
+/// How a capability session's stop ended.
+public enum SessionStop: Equatable, Sendable {
+  /// The session stopped, or it never started.
+  case stopped
+  /// The system stop call failed with this error code.
+  case failed(code: Int?)
 }
 
 /// The start and the stop of one capability session whose start takes time, such as a camera
@@ -39,6 +66,17 @@ public struct SessionLifecycle: Sendable {
   private enum Phase { case idle, starting, running, ended }
   private var phase = Phase.idle
   private var stopRequested = false
+  private var stoppedItself = false
+
+  /// What the caller of `stop` must do.
+  public enum Stop: Equatable, Sendable {
+    /// Nothing runs and nothing can start, so the caller waits for nothing.
+    case nothingToStop
+    /// The session runs, and the caller must stop it now.
+    case stopNow
+    /// A start is under way, and its caller stops the session once the start returns.
+    case startUnderWay
+  }
 
   public init() {}
 
@@ -58,12 +96,30 @@ public struct SessionLifecycle: Sendable {
     return stopRequested
   }
 
-  /// Records a stop. It returns true only for a session that runs, which the caller must then
-  /// stop. A session that is still starting is stopped by the caller of `started`.
-  public mutating func stop() -> Bool {
+  /// Records a stop. A session that has not reached its system start call can no longer start, so
+  /// there is nothing to wait for. A session that is still starting is stopped by the caller of
+  /// `started`.
+  public mutating func stop() -> Stop {
     stopRequested = true
-    guard phase == .running else { return false }
+    switch phase {
+    case .idle, .ended: return .nothingToStop
+    case .starting: return .startUnderWay
+    case .running:
+      phase = .ended
+      return .stopNow
+    }
+  }
+
+  /// Records that the session stopped on its own, as a screen stream does when it reports an
+  /// error. The session then needs no stop.
+  public mutating func stoppedOnItsOwn() {
     phase = .ended
-    return true
+    stoppedItself = true
+  }
+
+  /// The result of a system stop call that failed with `code`. After the session stopped on its
+  /// own the failure is not reported, because the session is stopped.
+  public func failedStop(code: Int?) -> SessionStop {
+    stoppedItself ? .stopped : .failed(code: code)
   }
 }

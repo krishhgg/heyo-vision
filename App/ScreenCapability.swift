@@ -33,7 +33,7 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
   private let lock = NSLock()
   private var stream: SCStream?
   private var lifecycle = SessionLifecycle()
-  private var startup: Task<Void, Never>?
+  private var startup: Task<SessionStop, Never>?
 
   init(report: @escaping @Sendable (CapabilityEvent) -> Void, exclusions: ExclusionList) {
     self.report = report
@@ -42,14 +42,17 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
     lock.withLock { self.startup = startup }
   }
 
-  private func start(exclusions: ExclusionList) async {
+  private func start(exclusions: ExclusionList) async -> SessionStop {
     do {
       let content = try await SCShareableContent.excludingDesktopWindows(
         false, onScreenWindowsOnly: true)
       let display =
         content.displays.first { CGDisplayIsBuiltin($0.displayID) != 0 }
         ?? content.displays.first { $0.displayID == CGMainDisplayID() }
-      guard let display else { return report(.failure(.unavailable)) }
+      guard let display else {
+        report(.failure(.unavailable))
+        return .stopped
+      }
       let own = Bundle.main.bundleIdentifier ?? ""
       let apps = content.applications.filter {
         exclusions.admitsToScreenFilter($0.bundleIdentifier, ownBundleID: own)
@@ -66,21 +69,35 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
         self.stream = stream
         return lifecycle.mayStart()
       }
-      guard mayStart else { return }
+      guard mayStart else { return .stopped }
       try await stream.startCapture()
       // A stop that came while the stream started found nothing running, so this task stops it.
-      if lock.withLock({ lifecycle.started() }) { try? await stream.stopCapture() }
+      if lock.withLock({ lifecycle.started() }) { return await end(stream) }
     } catch {
       report(.failure(Self.result(error)))
     }
+    return .stopped
   }
 
-  /// Stops a running stream, then waits for a start under way, which stops its own stream. A stream
-  /// that never started is not stopped, so no stop error reaches the test.
-  func stop() async {
-    let (running, startup) = lock.withLock { (lifecycle.stop() ? stream : nil, self.startup) }
-    try? await running?.stopCapture()
-    await startup?.value
+  /// Stops a running stream, or waits for a start under way, which stops its own stream and
+  /// returns the stop's result. It waits for nothing while setup has not reached `startCapture`,
+  /// because the stream can then no longer start. A stream that never started, or that stopped on
+  /// its own, is not stopped, so no stop error reaches the test.
+  func stop() async -> SessionStop {
+    switch lock.withLock({ (lifecycle.stop(), stream, startup) }) {
+    case (.stopNow, let stream?, _): await end(stream)
+    case (.startUnderWay, _, let startup?): await startup.value
+    default: .stopped
+    }
+  }
+
+  private func end(_ stream: SCStream) async -> SessionStop {
+    do {
+      try await stream.stopCapture()
+      return .stopped
+    } catch {
+      return lock.withLock { lifecycle.failedStop(code: (error as NSError).code) }
+    }
   }
 
   func stream(
@@ -96,6 +113,7 @@ private final class ScreenSession: NSObject, CapabilitySession, SCStreamOutput, 
   }
 
   func stream(_ stream: SCStream, didStopWithError error: any Error) {
+    lock.withLock { lifecycle.stoppedOnItsOwn() }
     report(.failure(Self.result(error)))
   }
 

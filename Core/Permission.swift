@@ -78,6 +78,9 @@ public struct CapabilityResult: Codable, Equatable, Sendable {
     case permissionRefused
     /// Another error, whose code is in `code`.
     case systemError
+    /// The session did not stop within `CapabilityTest.stopDeadline`. It still stops once the
+    /// system call it waits for returns.
+    case didNotStop
   }
 
   public let outcome: Outcome

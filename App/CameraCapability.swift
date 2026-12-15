@@ -58,13 +58,13 @@ private final class CameraSession: NSObject, CapabilitySession,
       } catch {
         return report(.failure(.failed(.systemError, code: (error as NSError).code)))
       }
+      guard lifecycle.withLock({ $0.mayStart() }) else { return }
       observer = NotificationCenter.default.addObserver(
         forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
       ) { [report] note in
         let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
         report(.failure(.failed(.systemError, code: error?.code)))
       }
-      guard lifecycle.withLock({ $0.mayStart() }) else { return }
       // startRunning blocks, so a stop can arrive while it runs. That stop finds the camera not
       // yet running, so this block stops it.
       session.startRunning()
@@ -72,15 +72,17 @@ private final class CameraSession: NSObject, CapabilitySession,
     }
   }
 
-  /// Returns after the queued cleanup has run. It runs after any setup already on the queue, so
-  /// the camera cannot come on after the test reports its result.
-  func stop() async {
-    let stopNow = lifecycle.withLock { $0.stop() }
-    await withCheckedContinuation { done in
+  /// Returns at once while setup has not reached `startRunning`, because the camera can then no
+  /// longer start. Otherwise it returns after the queued cleanup, which follows a start under way,
+  /// so the camera cannot come on after the test reports its result.
+  func stop() async -> SessionStop {
+    let stop = lifecycle.withLock { $0.stop() }
+    guard stop != .nothingToStop else { return .stopped }
+    return await withCheckedContinuation { done in
       queue.async { [self] in
-        if stopNow { session.stopRunning() }
+        if stop == .stopNow { session.stopRunning() }
         if let observer { NotificationCenter.default.removeObserver(observer) }
-        done.resume()
+        done.resume(returning: .stopped)
       }
     }
   }

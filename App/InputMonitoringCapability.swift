@@ -34,5 +34,8 @@ struct InputMonitoringCapability: Capability {
 private final class TapSession: CapabilitySession, @unchecked Sendable {
   private let tap: CFMachPort?
   init(tap: CFMachPort?) { self.tap = tap }
-  func stop() async { if let tap { CFMachPortInvalidate(tap) } }
+  func stop() async -> SessionStop {
+    if let tap { CFMachPortInvalidate(tap) }
+    return .stopped
+  }
 }
