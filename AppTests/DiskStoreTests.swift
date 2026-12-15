@@ -565,7 +565,8 @@ struct DiskStoreTests {
       let created = try noon()
       try await store.put(syntheticImage(1), id: "crop-1.png", created: time(created))
       let now = created.addingTimeInterval(336 * 3600 + offset)
-      #expect(try await store.sweepExpired(now: now) == (swept ? ["crop-1.png"] : []))
+      let report = try await store.sweepExpired(now: now)
+      #expect(report == SweepReport(expired: swept ? ["crop-1.png"] : []))
       #expect(try await store.items().value.map(\.id) == (swept ? [] : ["crop-1.png"]))
     }
   }
@@ -577,23 +578,63 @@ struct DiskStoreTests {
       try await store.put(Data("an answer".utf8), id: "answer-1.txt", created: time(try noon()))
       let counts = try await store.dailyCounts()
       let years = try noon().addingTimeInterval(3 * 365 * 86_400)
-      #expect(try await store.sweepExpired(now: years) == ["answer-1.txt"])
+      #expect(try await store.sweepExpired(now: years).expired == ["answer-1.txt"])
       #expect(try await store.records(CaptureGap.self).value == [gap(1, at: try noon())])
       #expect(try await store.dailyCounts().value == counts.value)
     }
   }
 
-  @Test func sweepsAnItemWhoseCreationTimeIsDamaged() async throws {
+  @Test func deletesAnItemWhoseCreationTimeIsDamagedAndSaysSo() async throws {
     try await withStore { store, root in
       try await store.put(Data("text".utf8), id: "answer-2.txt", created: time(try noon()))
+      try await store.put(Data("text".utf8), id: "answer-3.txt", created: time(try noon()))
       try Data("{}".utf8).write(to: root.appending(path: "captured/answer-2.txt/created.json"))
-      #expect(try await store.items().unread == [.damaged: 1])
-      #expect(try await store.sweepExpired(now: try noon()) == ["answer-2.txt"])
+      try fileManager.removeItem(at: root.appending(path: "captured/answer-3.txt/created.json"))
+      #expect(try await store.items().unread == [.damaged: 2])
+      let report = try await store.sweepExpired(now: try noon())
+      #expect(report == SweepReport(deletedEarly: ["answer-2.txt", "answer-3.txt"]))
+      #expect(
+        try fileManager.contentsOfDirectory(atPath: root.appending(path: "captured").path) == [])
+    }
+  }
+
+  @Test func keepsAnItemWhoseCreationTimeCannotBeReadForNow() async throws {
+    try await withStore { store, root in
+      try await store.put(Data("text".utf8), id: "answer-4.txt", created: time(try noon()))
+      let created = root.appending(path: "captured/answer-4.txt/created.json")
+      try setMode(0o000, of: created)
+      defer { try? setMode(0o600, of: created) }
+      let years = try noon().addingTimeInterval(3 * 365 * 86_400)
+      #expect(try await store.items().unread == [.unavailable: 1])
+      #expect(try await store.sweepExpired(now: years) == SweepReport(unreadable: ["answer-4.txt"]))
+      try setMode(0o600, of: created)
+      #expect(try await store.sweepExpired(now: years) == SweepReport(expired: ["answer-4.txt"]))
+    }
+  }
+
+  @Test func keepsSweepingPastAnItemItCannotDelete() async throws {
+    try await withStore { store, root in
+      for number in 1...3 {
+        try await store.put(
+          syntheticImage(UInt8(number)), id: "crop-\(number).png", created: time(try noon()))
+      }
+      let stuck = root.appending(path: "captured/crop-1.png/crop-1.png")
+      try fileManager.setAttributes([.immutable: true], ofItemAtPath: stuck.path)
+      defer { try? fileManager.setAttributes([.immutable: false], ofItemAtPath: stuck.path) }
+      let years = try noon().addingTimeInterval(3 * 365 * 86_400)
+      var report = try await store.sweepExpired(now: years)
+      #expect(
+        report
+          == SweepReport(expired: ["crop-2.png", "crop-3.png"], failed: ["captured/crop-1.png"]))
+      #expect(try await store.items().value.map(\.id) == ["crop-1.png"])
+      try fileManager.setAttributes([.immutable: false], ofItemAtPath: stuck.path)
+      report = try await store.sweepExpired(now: years)
+      #expect(report == SweepReport(expired: ["crop-1.png"]))
     }
   }
 
   @Test func storesItemsUnderCheckedIdentifiers() async throws {
-    try await withStore { store, _ in
+    try await withStore { store, root in
       let image = syntheticImage(2)
       try await store.put(image, id: "crop-2.png", created: time(try noon()))
       #expect(try await store.content(of: "crop-2.png") == image)
@@ -602,11 +643,39 @@ struct DiskStoreTests {
       await #expect(throws: StoreError.itemExists("crop-2.png")) {
         try await store.put(Data(), id: "crop-2.png", created: time(try noon()))
       }
-      for bad in ["../escape", ".hidden", "a/b", "", "created.json"] {
-        await #expect(throws: StoreError.badName(bad)) {
-          try await store.put(Data(), id: bad, created: time(try noon()))
+      let bad = [
+        "../escape", ".hidden", "a/b", "", "created.json", "CREATED.JSON", "Crop-2.png",
+        "crop-\u{e9}.png", String(repeating: "a", count: 129),
+      ]
+      for id in bad {
+        await #expect(throws: StoreError.badName(id)) {
+          try await store.put(syntheticImage(9), id: id, created: time(try noon()))
         }
       }
+      #expect(
+        try fileManager.contentsOfDirectory(atPath: root.appending(path: "staging").path) == [])
+      #expect(try await store.content(of: "crop-2.png") == image)
+    }
+  }
+
+  @Test func removesAFailedDraftAtOnceAndSweepsLeftovers() async throws {
+    try await withStore { store, root in
+      let captured = root.appending(path: "captured")
+      let staging = root.appending(path: "staging")
+      try setMode(0o500, of: captured)
+      defer { try? setMode(0o700, of: captured) }
+      await #expect(throws: (any Error).self) {
+        try await store.put(syntheticImage(8), id: "crop-8.png", created: time(try noon()))
+      }
+      #expect(try fileManager.contentsOfDirectory(atPath: staging.path) == [])
+      try setMode(0o700, of: captured)
+
+      // A draft whose cleanup failed earlier.
+      let leftover = staging.appending(path: "draft")
+      try fileManager.createDirectory(at: leftover, withIntermediateDirectories: false)
+      try syntheticImage(8).write(to: leftover.appending(path: "crop-8.png"))
+      #expect(try await store.sweepExpired(now: try noon()) == SweepReport())
+      #expect(try fileManager.contentsOfDirectory(atPath: staging.path) == [])
     }
   }
 
@@ -655,9 +724,15 @@ struct DiskStoreTests {
       let target = outside.appending(path: "target.jsonl")
       try Data().write(to: target)
       try await withRoot { root in
-        let file = log("captureGap", on: "2026-12-15", in: root)
+        let captured = root.appending(path: "captured")
         try await reopening(root) { store in
           try await store.append(gap(1, at: try noon()))
+          try fileManager.removeItem(at: captured)
+          try fileManager.createSymbolicLink(at: captured, withDestinationURL: outside)
+          await #expect(throws: StoreError.unsupportedEntry("captured")) {
+            try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+          }
+          let file = log("captureGap", on: "2026-12-15", in: root)
           try fileManager.removeItem(at: file)
           try fileManager.createSymbolicLink(at: file, withDestinationURL: target)
           await #expect(throws: StoreError.unsupportedEntry("logs/2026-12-15/captureGap.jsonl")) {
@@ -665,15 +740,15 @@ struct DiskStoreTests {
           }
           let read = try await store.records(CaptureGap.self)
           #expect(read.value.isEmpty && read.unread == [.damaged: 1])
+          // Delete-all removes the symlinks themselves and nothing they point to.
+          try await store.deleteAll()
+          #expect(try snapshot(root).keys.sorted() == emptyLayout)
         }
-        await #expect(throws: StoreError.unsupportedEntry("logs/2026-12-15/captureGap.jsonl")) {
-          try await open(root)
-        }
-        try fileManager.removeItem(at: file)
-        try await reopening(root) { store in
-          let read = try await store.records(CaptureGap.self)
-          #expect(read.value.isEmpty)
-        }
+        try fileManager.removeItem(at: captured)
+        try fileManager.createSymbolicLink(at: captured, withDestinationURL: outside)
+        await #expect(throws: StoreError.unsupportedEntry("captured")) { try await open(root) }
+        try fileManager.removeItem(at: captured)
+        try await reopening(root) { _ in }
       }
       #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == ["target.jsonl"])
       #expect(try readFile(target).isEmpty)

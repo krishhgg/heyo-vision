@@ -7,10 +7,10 @@ import Foundation
 /// The store holds the root open and locked for its whole life, so a second store on the same
 /// root, in this process or another, fails to open until the first is released. Each open marks
 /// the root excluded from Time Machine, refuses an entry it does not support anywhere under it,
-/// and sets every folder to 0700 and every file to 0600. The logs and counts are read and
-/// written inside folders the store opened itself, never through a symlink. Every method runs on
-/// the actor without suspending, so two calls from different tasks run one after the other and
-/// disk work stays off the main actor.
+/// and sets every folder to 0700 and every file to 0600. The logs, the counts and the captured
+/// items are read and written inside folders the store opened itself, never through a symlink.
+/// Every method runs on the actor without suspending, so two calls from different tasks run one
+/// after the other and disk work stays off the main actor.
 public actor DiskStore {
   public nonisolated let root: URL
   let boundary: DayBoundary
@@ -138,27 +138,6 @@ public actor DiskStore {
     try files.removeItem(at: staging)
     try prepare()
   }
-
-  func makeFolder(_ url: URL) throws {
-    try files.createDirectory(
-      at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-  }
-
-  /// Creates a file that does not exist yet, readable by the user only, and writes it through its
-  /// own descriptor, so no temporary file is made anywhere else.
-  func makeFile(_ url: URL, contents: Data) throws {
-    let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-    defer { try? handle.close() }
-    try handle.write(contentsOf: contents)
-  }
-
-  func readFile(_ url: URL) throws -> Data {
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
-    return try handle.readToEnd() ?? Data()
-  }
 }
 
 /// What a read returned, and how many entries it skipped, by cause.
@@ -177,6 +156,8 @@ public enum UnreadCause: Hashable, Sendable {
   case otherKind
   /// It is torn, blank or does not parse, for example because the app was killed while writing.
   case damaged
+  /// It could not be read this time, for example because of a permission or input-output error.
+  case unavailable
 }
 
 public enum StoreError: Error, Equatable {
@@ -202,10 +183,20 @@ public enum StoreError: Error, Equatable {
   case unsupportedEntry(String)
 }
 
-/// Kinds and item identifiers become file names, so a name must start with a letter or a digit
-/// and hold only letters, digits, dots, hyphens and underscores. `created.json` is taken.
+/// Kinds become file names, so a kind must start with a letter or a digit and hold only letters,
+/// digits, dots, hyphens and underscores, up to 128 characters.
 func checkedName(_ name: String) throws -> String {
-  guard name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]{0,127}/) != nil, name != "created.json"
-  else { throw StoreError.badName(name) }
+  guard name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]{0,127}/) != nil else {
+    throw StoreError.badName(name)
+  }
   return name
+}
+
+/// Item identifiers follow the same rule in lowercase only, so two identifiers never name one
+/// folder on a volume that ignores case. `created.json` is taken.
+func checkedItemID(_ id: String) throws -> String {
+  guard id.wholeMatch(of: /[a-z0-9][a-z0-9._-]{0,127}/) != nil, id != "created.json" else {
+    throw StoreError.badName(id)
+  }
+  return id
 }
