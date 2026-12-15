@@ -5,13 +5,13 @@ import Foundation
 /// A gap opens when a stream stops and closes when the stream may record again. A change of
 /// reason closes one gap and opens the next at the same instant. Capture counts as stopped until
 /// the first decision, but no gap covers that time, because the app was not yet watching. A gap
-/// never spans a boot. When the tracker moves to a new boot, it has left the old one. A decision,
-/// a time or a flush in a boot it has left changes nothing and returns no gaps, except that such a
-/// flush still closes the open gaps at the newest decision. The tracker keeps one entry for each
-/// boot it has left, so its memory of them grows by one entry per boot change. A running process
-/// does not see a boot change.
+/// never spans a boot. When the tracker moves to a new boot, it has left the old one. A decision
+/// or a time in a boot it has left changes nothing and returns no gaps. A flush in a boot the
+/// tracker has left first places waiting decisions, then closes the resulting open gaps at the
+/// newest decision. The tracker keeps one entry for each boot it has left, so its memory of them
+/// grows by one entry per boot change. A running process does not see a boot change.
 public struct CaptureGapTracker: Equatable, Sendable {
-  /// How many decisions wait before a new one can take the place of the newest waiting one.
+  /// The most decisions that wait.
   static let waitingLimit = 256
 
   public struct OpenGap: Equatable, Sendable {
@@ -50,7 +50,11 @@ public struct CaptureGapTracker: Equatable, Sendable {
   /// A decision from a new boot first closes every open gap at the newest time of the old boot,
   /// the last moment known, then counts as a first decision. Feeding an unchanged decision moves
   /// that last moment forward.
-  public mutating func apply(_ decision: CaptureDecision, at time: RecordTime) -> [CaptureGap] {
+  ///
+  /// This is the step that `apply(_:date:)` and `flush(at:)` share. It is internal, because it
+  /// does not place the decisions that wait, so a caller that mixed it with them could put a
+  /// decision around a waiting one.
+  mutating func apply(_ decision: CaptureDecision, at time: RecordTime) -> [CaptureGap] {
     guard !left.contains(time.boot) else { return [] }
     var closed: [CaptureGap] = []
     if let latest, latest.boot != time.boot {
@@ -88,19 +92,17 @@ public struct CaptureGapTracker: Equatable, Sendable {
   ///
   /// A decision whose clock sample failed gives a host time that is late by any time the Mac slept
   /// since the last time the gate counted. So it waits, and returns nothing, until a decision made
-  /// at a time that counted, or a flush. Decisions that come while one waits wait behind it. Every
-  /// waiting decision stops every stream, because a decision that allows a stream was made at a
-  /// time that counted. When `waitingLimit` decisions or more wait, a new one takes the place of
-  /// the newest waiting one, unless that one carries lapses, or it, the one before it and the new
-  /// one are not all from one boot. The replaced decision is dropped as if it had never come. So
-  /// the stops stay covered from the first waiting decision on, and what is lost is a change of
-  /// reason between the replaced decision and the new one. When a decision made at a time that
-  /// counted comes in the same boot, each waiting failed decision is placed at that decision's host
-  /// time less the time between the two continuous reads. A decision from another boot leaves it at
-  /// its host time. A stream's `unconfirmed` moment moves with its decision and never before the
-  /// decision the gate made before it. Nothing is placed before boot, before the newest decision
-  /// applied in the same boot or before the last flush in it. `open` and `latest` do not show a
-  /// waiting decision.
+  /// at a time that counted, a flush, or a decision that comes when `waitingLimit` wait. Decisions
+  /// that come while one waits wait behind it. When a decision made at a time that counted comes
+  /// in the same boot, each waiting failed decision is placed at that decision's host time less
+  /// the time between the two continuous reads. A decision from another boot leaves it at its host
+  /// time. When `waitingLimit` decisions wait and another comes, the waiting ones are placed
+  /// first, each at its host time, and the gaps that closes are returned. So no more than
+  /// `waitingLimit` decisions wait, and what is lost is the later clock sample that would have
+  /// bounded how late those host times are. A stream's `unconfirmed` moment moves with its
+  /// decision and never before the decision the gate made before it. Nothing is placed before
+  /// boot, before the newest decision applied in the same boot or before the last flush in it.
+  /// `open` and `latest` do not show a waiting decision.
   public mutating func apply(_ decision: GateDecision, date: Date) -> [CaptureGap] {
     guard let boot = decision.boot, let host = decision.host, !left.contains(boot) else {
       return []
@@ -113,24 +115,21 @@ public struct CaptureGapTracker: Equatable, Sendable {
       return []
     }
     let counted = decision.time != nil && decision.read != nil
+    let full = waiting.count >= Self.waitingLimit
+    var closed = full ? settle(boot: nil, host: host, read: nil) : []
     guard counted || (decision.time != nil && waiting.isEmpty) else {
-      let count = waiting.count
-      if count >= Self.waitingLimit, let newest = waiting.last, newest.decision.lapses.isEmpty,
-        waiting[count - 2].decision.boot == newest.decision.boot, newest.decision.boot == boot
-      {
-        waiting.removeLast()
-      }
       waiting.append(Waiting(decision: decision, date: date))
-      return []
+      return closed
     }
-    let before = settle(boot: boot, host: host, read: counted ? decision.read : nil)
-    return before + place(decision, date: date, at: host)
+    closed += settle(boot: boot, host: host, read: counted ? decision.read : nil)
+    return closed + place(decision, date: date, at: host)
   }
 
   /// Places the waiting decisions in order. `host` is the host time of a later moment in `boot`,
   /// and `read` its continuous read. A flush supplies no continuous read. It caps each failed
-  /// estimate in `boot` at the flush time before `place` applies its lower bounds.
-  private mutating func settle(boot: UUID, host: MonotonicTime, read: Int64?) -> [CaptureGap] {
+  /// estimate in `boot` at the flush time before `place` applies its lower bounds. A decision
+  /// that comes when `waitingLimit` wait supplies no boot, so each estimate stays as it is.
+  private mutating func settle(boot: UUID?, host: MonotonicTime, read: Int64?) -> [CaptureGap] {
     let held = waiting
     waiting = []
     var closed: [CaptureGap] = []

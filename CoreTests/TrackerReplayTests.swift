@@ -203,27 +203,25 @@ struct TrackerReplayTests {
     #expect(decision.spans[.input]?.validUntil == .max)
   }
 
-  // Every clock sample fails for longer than the limit. A tracker given every decision ends up
-  // holding the same as one given only the first decisions up to the limit and the newest.
-  @Test func theWaitingListKeepsItsFirstDecisionsAndTheNewest() {
+  // Every clock sample fails for longer than twice the limit. Each decision that comes when the
+  // limit wait places the waiting ones, so `latest` moves to the newest of them and the new
+  // decision waits alone.
+  @Test func noMoreThanTheLimitWait() {
     var gate = GateReadings()
-    var every = CaptureGapTracker()
-    var some = CaptureGapTracker()
-    let allowed = gate.refresh(t(10_000))
-    _ = every.apply(allowed, date: date(10_000))
-    _ = some.apply(allowed, date: date(10_000))
-    let count = limit + 44
-    for i in 0..<count {
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.refresh(t(10_000)), date: date(10_000))
+    for i in 0...(2 * limit) {
       let stop = gate.decide(live(paused: i % 2 == 0), clockFailedAt: failed(10_100 + i))
-      _ = every.apply(stop, date: date(10_100 + i))
-      if i < limit - 1 || i == count - 1 { _ = some.apply(stop, date: date(10_100 + i)) }
+      let gaps = tracker.apply(stop, date: date(10_100 + i))
+      let placed = i / limit * limit
+      #expect(tracker.latest?.monotonic == host(placed == 0 ? 10_000 : 10_100 + placed - 1))
+      #expect(gaps.isEmpty == (i % limit != 0 || i == 0))
     }
-    #expect(every == some)
   }
 
-  // The list is full when a secure input stop comes, and the next decision replaces it. The
-  // stops stay covered, and only the secure input reason is lost.
-  @Test func aReplacedDecisionLosesOnlyItsReason() {
+  // The limit wait, the newest a secure input stop, when another failed decision comes. Every
+  // waiting decision is placed at its host time, so no reason and no part of the stop is lost.
+  @Test func decisionsPlacedAtTheLimitKeepTheirReasons() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
     _ = tracker.apply(gate.refresh(t(10_000)), date: date(10_000))
@@ -233,15 +231,20 @@ struct TrackerReplayTests {
     }
     _ = tracker.apply(
       gate.decide(live(secure: true), clockFailedAt: failed(10_400)), date: date(10_400))
-    _ = tracker.apply(gate.decide(live(), clockFailedAt: failed(10_500)), date: date(10_500))
-    let gaps = tracker.apply(gate.refresh(t(10_600)), date: date(10_600))
+    var gaps = tracker.apply(
+      gate.decide(live(), clockFailedAt: failed(10_500)), date: date(10_500))
+    #expect(tracker.latest?.monotonic == host(10_400))
+    gaps += tracker.apply(gate.refresh(t(10_600)), date: date(10_600))
     #expect(
-      input(gaps) == [Span(.unconfirmed, 10_100, 10_300), Span(.captureFault, 10_300, 10_600)])
+      input(gaps) == [
+        Span(.unconfirmed, 10_100, 10_300), Span(.captureFault, 10_300, 10_400),
+        Span(.secureInput, 10_400, 10_500), Span(.captureFault, 10_500, 10_600),
+      ])
   }
 
   // The tracker misses an allowing decision, so a waiting decision after the first carries
-  // lapses. It is newest when the list is full, and it is kept, with its pause.
-  @Test func aWaitingDecisionWithLapsesIsKept() {
+  // lapses. It is the newest when the limit wait, and it is placed with its pause.
+  @Test func aWaitingDecisionWithLapsesIsPlacedAtTheLimit() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
     _ = tracker.apply(gate.refresh(t(10_000)), date: date(10_000))
@@ -253,8 +256,9 @@ struct TrackerReplayTests {
     let lapsed = gate.decide(live(paused: true), clockFailedAt: failed(11_400))
     #expect(lapsed.lapses[.input] == host(11_300))
     _ = tracker.apply(lapsed, date: date(11_400))
-    _ = tracker.apply(gate.decide(live(), clockFailedAt: failed(11_500)), date: date(11_500))
-    let gaps = tracker.apply(gate.refresh(t(11_600)), date: date(11_600))
+    var gaps = tracker.apply(
+      gate.decide(live(), clockFailedAt: failed(11_500)), date: date(11_500))
+    gaps += tracker.apply(gate.refresh(t(11_600)), date: date(11_600))
     #expect(
       input(gaps) == [
         Span(.unconfirmed, 10_100, 10_300), Span(.captureFault, 10_300, 11_400),
@@ -262,9 +266,9 @@ struct TrackerReplayTests {
       ])
   }
 
-  // The list is full when the gate moves to boot b. The first waiting decision in boot b is not
-  // replaced, so boot b's stop starts there.
-  @Test func theFirstWaitingDecisionOfABootIsKept() {
+  // The limit wait, the newest the first decision in boot b, when another comes. Boot a's gaps
+  // end at its newest decision and boot b's stop starts at its first.
+  @Test func decisionsPlacedAtTheLimitKeepABootsFirstStop() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
     _ = tracker.apply(gate.refresh(t(10_000)), date: date(10_000))
@@ -274,9 +278,9 @@ struct TrackerReplayTests {
     }
     _ = gate.sessionIsDue(at: t(1_000, boot: b))
     _ = tracker.apply(gate.decide(live(), clockFailedAt: failed(1_100)), date: date(1_100))
-    _ = tracker.apply(
+    var gaps = tracker.apply(
       gate.decide(live(secure: true), clockFailedAt: failed(1_200)), date: date(1_200))
-    let gaps = tracker.apply(gate.refresh(t(1_300, boot: b)), date: date(1_300))
+    gaps += tracker.apply(gate.refresh(t(1_300, boot: b)), date: date(1_300))
     #expect(
       input(gaps) == [
         Span(.unconfirmed, 10_100, 10_300), Span(.captureFault, 10_300, 10_354),
@@ -284,9 +288,9 @@ struct TrackerReplayTests {
       ])
   }
 
-  // The list is full and its newest decision is the last in boot a when a decision from boot b
-  // comes. Boot a's newest decision is not replaced, so boot a's gaps still end there.
-  @Test func theLastWaitingDecisionOfABootIsKept() {
+  // The limit wait, the newest the last decision in boot a, when a decision from boot b comes.
+  // Boot a's gaps still end at that last decision.
+  @Test func decisionsPlacedAtTheLimitKeepABootsLastStop() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
     _ = tracker.apply(gate.refresh(t(10_000)), date: date(10_000))
@@ -297,8 +301,9 @@ struct TrackerReplayTests {
     _ = tracker.apply(
       gate.decide(live(secure: true), clockFailedAt: failed(10_400)), date: date(10_400))
     _ = gate.sessionIsDue(at: t(1_000, boot: b))
-    _ = tracker.apply(gate.decide(live(), clockFailedAt: failed(1_100)), date: date(1_100))
-    let gaps = tracker.apply(gate.refresh(t(1_200, boot: b)), date: date(1_200))
+    var gaps = tracker.apply(
+      gate.decide(live(), clockFailedAt: failed(1_100)), date: date(1_100))
+    gaps += tracker.apply(gate.refresh(t(1_200, boot: b)), date: date(1_200))
     #expect(
       input(gaps) == [
         Span(.unconfirmed, 10_100, 10_300), Span(.captureFault, 10_300, 10_400),

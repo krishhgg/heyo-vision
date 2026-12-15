@@ -1,6 +1,7 @@
-import Core
 import Foundation
 import Testing
+
+@testable import Core
 
 private let a = UUID(uuidString: "00000000-0000-0000-0000-0000000000F1")!
 private let b = UUID(uuidString: "00000000-0000-0000-0000-0000000000F2")!
