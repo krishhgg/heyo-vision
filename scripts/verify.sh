@@ -291,6 +291,15 @@ check_refusals() {
     echo "write: the app wrote evidence outside .local/verify/" >&2
     status=1
   fi
+  echo "1 1 start watch" >"$outside/probe.log" || { rm -rf "$outside"; return 1; }
+  check mark 2 "the probe log must lie beneath .local/probe/" "$EXEC" --mark \
+    "$WORK/link/probe.log" --name lock || status=1
+  check summarize 2 "the probe log must lie beneath .local/probe/" "$EXEC" --summarize \
+    "$WORK/link/probe.log" || status=1
+  if [ "$(cat "$outside/probe.log")" != "1 1 start watch" ]; then
+    echo "mark: the app wrote to a probe log outside .local/probe/" >&2
+    status=1
+  fi
   rm -rf "$outside"
   cp "$granted/written.json" "$WORK/reused.json" || return 1
   check reused 2 "a file is already at the evidence path" "$EXEC" --verify "$WORK/reused.json" \

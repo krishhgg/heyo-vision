@@ -65,7 +65,8 @@ import Synchronization
   }
 
   /// Every 100 ms on the main run loop, logs the four statuses as this process reads them and the
-  /// session's lock and console keys, as 1, 0 or `-` when there is no session.
+  /// session's lock and console keys, as `ProbeLine.tick` writes them. The tick's time is taken
+  /// when the timer fires, before any read.
   private func startTicks() {
     let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
@@ -75,10 +76,9 @@ import Synchronization
   }
 
   private func tick() {
-    let states = capabilities.map { $0.status().rawValue }.joined(separator: " ")
-    let keys = sessionKeys()
-    let flags = [keys?.locked, keys?.onConsole].map { $0.map { $0 ? "1" : "0" } ?? "-" }
-    log.write("tick \(states) \(flags.joined(separator: " "))")
+    log.write(
+      line: ProbeLine.tick(
+        clocks: ProbeClock.now, states: { capabilities.map { $0.status() } }, keys: sessionKeys))
   }
 
   /// Starts each capability whose permission reads as granted now, because using one without its
@@ -99,6 +99,9 @@ import Synchronization
           case .failure(let result):
             let failure = result.failure?.rawValue ?? result.outcome.rawValue
             log.write("failure \(name) \(failure) \(result.code.map(String.init) ?? "-")")
+          case .permissionMissing:
+            // The Accessibility capability reads nothing while its status is not granted.
+            log.write("failure \(name) permissionMissing -")
           }
         })
     }
@@ -183,14 +186,32 @@ private final class Load: Sendable {
 final class ProbeLog: Sendable {
   private let file: Int32
 
+  /// Opens the regular file at `path`, which must not be a symlink. When an earlier writer quit
+  /// in the middle of a line, that line gets ` torn` and a newline, so that the summary counts it
+  /// as unreadable and this writer starts on a fresh line.
   init?(path: String) {
-    file = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+    file = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard file >= 0 else { return nil }
+    var info = stat()
+    var last = UInt8(ascii: "\n")
+    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+      close(file)
+      return nil
+    }
+    if info.st_size > 0, pread(file, &last, 1, info.st_size - 1) != 1 || last != UInt8(ascii: "\n")
+    {
+      write(line: " torn\n")
+    }
   }
 
   func write(_ text: String) {
-    let line = Array("\(ProbeClock.uptime()) \(ProbeClock.continuous()) \(text)\n".utf8)
-    _ = line.withUnsafeBufferPointer { Darwin.write(file, $0.baseAddress, $0.count) }
+    let now = ProbeClock.now()
+    write(line: ProbeLine.line(uptime: now.uptime, continuous: now.continuous, text))
+  }
+
+  func write(line: String) {
+    let bytes = Array(line.utf8)
+    _ = bytes.withUnsafeBufferPointer { Darwin.write(file, $0.baseAddress, $0.count) }
   }
 }
 
@@ -199,4 +220,5 @@ enum ProbeClock {
   static func uptime() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
   /// Nanoseconds that keep counting while the Mac sleeps.
   static func continuous() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) }
+  static func now() -> (uptime: Int64, continuous: Int64) { (uptime(), continuous()) }
 }

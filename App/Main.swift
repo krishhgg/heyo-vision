@@ -30,13 +30,13 @@ enum Main {
     case .evaluate(let options):
       exit(evaluate(options))
     case .probe(let path, let watchOnly):
-      guard let log = ProbeLog(path: path) else { fail("cannot open the probe log at \(path)") }
+      let log = probeLog(path)
       runWithoutWindows { await Probe(log: log).run(watchOnly: watchOnly) }
-    case .mark(let path, let name):
-      guard let log = ProbeLog(path: path) else { fail("cannot open the probe log at \(path)") }
-      log.write("mark \(name)")
+    case .mark(let path, let name, let confirmed):
+      probeLog(path).write("\(confirmed ? "confirm" : "mark") \(name)")
       exit(0)
     case .summarize(let path):
+      guard let path = localPath(path, in: .probe) else { fail(outsideProbeFolder) }
       guard let data = FileManager.default.contents(atPath: path) else {
         fail("cannot read the probe log at \(path)")
       }
@@ -49,10 +49,19 @@ enum Main {
                --evaluate EVIDENCE --hosts FILE --run ID --step STEP [--no-camera]
                  [--commit ID] [--cdhash HASH] [--signature TEAM]
                --probe LOG [--watch-only]
-               --mark LOG --name NAME
+               --mark LOG --name NAME [--confirmed]
                --summarize LOG
         """)
     }
+  }
+
+  private static let outsideProbeFolder = "the probe log must lie beneath .local/probe/"
+
+  /// Opens the probe log at `path`, or quits with status 2.
+  private static func probeLog(_ path: String) -> ProbeLog {
+    guard let resolved = localPath(path, in: .probe) else { fail(outsideProbeFolder) }
+    guard let log = ProbeLog(path: resolved) else { fail("cannot open the probe log at \(path)") }
+    return log
   }
 
   private static func fail(_ message: String) -> Never {

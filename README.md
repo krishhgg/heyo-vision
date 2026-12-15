@@ -44,13 +44,13 @@ macOS records the app's designated requirement with each grant, and a grant surv
 
 - `scripts/verify.sh` runs once and expects all four permissions to be granted and working. Add `--no-camera` on a Mac without a camera.
 - `scripts/verify.sh --scenario` walks through the hardware steps of the section 0 pass check and says what to change in System Settings before each one.
-- `scripts/verify.sh --fixture` runs every step with fake capabilities. It then checks that a broken run fails, that a run without evidence cannot be judged, and that replayed evidence and paths outside `.local/verify/` are refused. It asks macOS for nothing and uses neither the camera nor screen capture. CI runs it.
+- `scripts/verify.sh --fixture` runs every step with fake capabilities. It then checks that a broken run fails, that a run without evidence cannot be judged, and that replayed evidence and paths outside `.local/verify/` are refused, and that the probe modes refuse a log outside `.local/probe/`. It asks macOS for nothing and uses neither the camera nor screen capture. CI runs it.
 
 Sign with a fixed identity before a real run, or macOS forgets the grants at every rebuild.
 
 ## Probe
 
-`scripts/probe.sh` starts the built app through `open` in its probe mode, which measures timer ticks, clock reads, session reads and how each capability delivers. Grant all four permissions first. The probe spends about 5 minutes on its own measurements, then the script asks you to lock the screen, switch users, sleep the Mac and turn off each permission in turn. Each step can be skipped. The log goes to `.local/probe/`, and the script prints its summary at the end. A full run takes at least 30 minutes, most of it in the sleep step.
+`scripts/probe.sh` starts the built app through `open` in its probe mode, which measures timer ticks, clock reads, session reads and how each capability delivers. Grant all four permissions first. The probe spends about 5 minutes on its own measurements, then the script asks you to lock the screen, switch users, sleep the Mac and turn off each permission in turn. Before each permission it asks you to open its pane, and after you turn the permission off it asks you to press Return. Each step can be skipped. The log goes to `.local/probe/`, and the script prints its summary at the end. A full run takes at least 30 minutes, most of it in the sleep step.
 
 ## Layout
 

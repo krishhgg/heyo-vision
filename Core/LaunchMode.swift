@@ -11,8 +11,9 @@ public enum LaunchMode: Equatable, Sendable {
   /// Measures timing and delivery and appends each sample to the log until it is stopped. A probe
   /// started again after it quit skips straight to watching the capabilities.
   case probe(log: String, watchOnly: Bool)
-  /// Appends one of the person's step marks to the probe log, on the probe's clocks.
-  case mark(log: String, name: String)
+  /// Appends one of the person's step marks to the probe log, on the probe's clocks. A confirmed
+  /// mark says that the person has finished the change the step asked for.
+  case mark(log: String, name: String, confirmed: Bool)
   /// Prints the summary of a probe log.
   case summarize(log: String)
 
@@ -55,11 +56,12 @@ public enum LaunchMode: Equatable, Sendable {
       self = .probe(log: log, watchOnly: options.has("--watch-only"))
     case "--mark":
       // A name is one word, so that it cannot break a log line.
-      guard let options = Options(arguments, values: ["--mark", "--name"], flags: []),
+      guard
+        let options = Options(arguments, values: ["--mark", "--name"], flags: ["--confirmed"]),
         let log = options["--mark"], let name = options["--name"], !name.isEmpty,
         name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
       else { return nil }
-      self = .mark(log: log, name: name)
+      self = .mark(log: log, name: name, confirmed: options.has("--confirmed"))
     case "--summarize":
       guard let options = Options(arguments, values: ["--summarize"], flags: []),
         let log = options["--summarize"]

@@ -2,7 +2,10 @@ import Foundation
 
 /// Summarizes a probe log. Each line holds the uptime and continuous clocks in nanoseconds, then a
 /// kind and its fields, as the probe mode writes them. The uptime clock stops while the Mac
-/// sleeps, and the continuous clock does not.
+/// sleeps, and the continuous clock does not. Only lines that end in a newline count. The summary
+/// orders them by the continuous clock before it reads them, because two processes append to the
+/// log and one can take its time before the other but write after it. Lines with equal continuous
+/// times keep their order in the file.
 public struct ProbeSummary: Sendable {
   public struct Ticks: Equatable, Sendable {
     public var count = 0
@@ -26,19 +29,30 @@ public struct ProbeSummary: Sendable {
   }
 
   /// What arrived from each capability after one of the person's marks, until the next mark. The
-  /// watch phase opens the first window.
+  /// watch phase opens the first window. A step that changes a setting marks its start before the
+  /// person acts and is confirmed after, and what arrived between the two counts in this window
+  /// only as before the confirmation.
   public struct Window: Equatable, Sendable {
     public var mark: String
     /// Nanoseconds since the log's first line, on the continuous clock.
     public var start: Int64
+    /// Nanoseconds from the mark to the person's confirmation, when there was one.
+    public var confirmed: Int64?
     public var deliveries: [Permission: Int] = [:]
-    /// Nanoseconds from the mark to the last delivery.
+    /// Nanoseconds from the confirmation, or from the mark without one, to the last delivery.
     public var lastDelivery: [Permission: Int64] = [:]
     public var failures: [Permission: Int] = [:]
-    /// The first status that differs from the one read before the mark. A window opened before
-    /// any status was read records none.
+    /// Deliveries and failures between the mark and the confirmation.
+    public var deliveriesBeforeConfirmation: [Permission: Int] = [:]
+    public var failuresBeforeConfirmation: [Permission: Int] = [:]
+    /// The first status that differs from the one read before the mark, timed from the mark. A
+    /// window opened before any status of this process was read records none.
     public var statusChange: [Permission: StatusChange] = [:]
+    /// How many times this process read the statuses after the mark.
+    public var statusReads = 0
     fileprivate var statesAtMark: [Permission: PermissionState] = [:]
+    /// The probe process the window belongs to. A later process's reads do not count in it.
+    fileprivate var process = 0
   }
 
   /// Ticks by phase: `ticksIdle`, `ticksActivity` and `watch`.
@@ -54,52 +68,77 @@ public struct ProbeSummary: Sendable {
   public private(set) var unreadable = 0
 
   public init(log: String) {
-    var origin: Int64?
-    var phase = ""
-    var lastTick: (uptime: Int64, continuous: Int64)?
-    var states: [Permission: PermissionState] = [:]
-    var keys: [String] = ["", ""]
-    for line in log.split(whereSeparator: \.isNewline) {
+    var records: [(uptime: Int64, continuous: Int64, fields: [String], index: Int)] = []
+    var lines = log.split(separator: "\n", omittingEmptySubsequences: false)
+    // The last piece has no newline after it, so it is not a record. A probe that quit while it
+    // wrote can leave one.
+    if let tail = lines.popLast(), !tail.isEmpty { unreadable += 1 }
+    for (index, line) in lines.enumerated() where !line.isEmpty {
       let parts = line.split(separator: " ").map(String.init)
       guard parts.count >= 3, let uptime = Int64(parts[0]), let continuous = Int64(parts[1]) else {
         unreadable += 1
         continue
       }
-      let at = continuous - (origin ?? continuous)
-      origin = origin ?? continuous
-      let fields = Array(parts.dropFirst(3))
-      switch (parts[2], fields.count) {
+      records.append((uptime, continuous, Array(parts.dropFirst(2)), index))
+    }
+    records.sort { ($0.continuous, $0.index) < ($1.continuous, $1.index) }
+    let origin = records.first?.continuous ?? 0
+    var phase = ""
+    var process = 0
+    var lastTick: (uptime: Int64, continuous: Int64)?
+    var states: [Permission: PermissionState] = [:]
+    var keys: [String] = ["", ""]
+    for (uptime, continuous, parts, _) in records {
+      let at = continuous - origin
+      let kind = parts[0]
+      let fields = Array(parts.dropFirst())
+      switch (kind, fields.count) {
       case ("start", 1), ("phase", 1):
-        phase = parts[2] == "phase" ? fields[0] : ""
+        phase = kind == "phase" ? fields[0] : ""
         lastTick = nil
-        timeline.append((at, "\(parts[2]) \(fields[0])"))
+        if kind == "start" {
+          // A new process has read nothing yet, so its first reads are not changes.
+          process += 1
+          states = [:]
+          keys = ["", ""]
+        }
+        timeline.append((at, "\(kind) \(fields[0])"))
         if phase == "watch" {
-          windows.append(Window(mark: "watch", start: at, statesAtMark: states))
+          windows.append(
+            Window(mark: "watch", start: at, statesAtMark: states, process: process))
         }
       case ("mark", 1):
-        windows.append(Window(mark: fields[0], start: at, statesAtMark: states))
+        windows.append(Window(mark: fields[0], start: at, statesAtMark: states, process: process))
         timeline.append((at, "mark \(fields[0])"))
+      case ("confirm", 1):
+        timeline.append((at, "confirm \(fields[0])"))
+        if let last = windows.indices.last, windows[last].mark == fields[0],
+          windows[last].confirmed == nil
+        {
+          windows[last].confirm(after: at - windows[last].start)
+        }
       case ("notice", 1), ("skip", 1), ("end", 0):
-        timeline.append((at, ([parts[2]] + fields).joined(separator: " ")))
+        timeline.append((at, ([kind] + fields).joined(separator: " ")))
       case ("span", 1) where Int64(fields[0]) != nil:
         spans[phase, default: Spans()].add(Int64(fields[0])!)
       case ("read", 1) where Int64(fields[0]) != nil:
         reads.append(Int64(fields[0])!)
       case ("deliver", 1), ("failure", 3):
-        guard let permission = Permission(rawValue: fields[0]), !windows.isEmpty else {
+        guard let permission = Permission(rawValue: fields[0]), let last = windows.indices.last
+        else {
           unreadable += 1
           continue
         }
-        let since = at - windows[windows.count - 1].start
-        if parts[2] == "deliver" {
-          windows[windows.count - 1].deliveries[permission, default: 0] += 1
-          windows[windows.count - 1].lastDelivery[permission] = since
+        let since = at - windows[last].start - (windows[last].confirmed ?? 0)
+        if kind == "deliver" {
+          windows[last].deliveries[permission, default: 0] += 1
+          windows[last].lastDelivery[permission] = since
         } else {
-          windows[windows.count - 1].failures[permission, default: 0] += 1
+          windows[last].failures[permission, default: 0] += 1
         }
       case ("tick", 6):
         let read = fields.prefix(4).compactMap(PermissionState.init(rawValue:))
-        guard read.count == 4 else {
+        guard read.count == 4, fields[4...].allSatisfy(["1", "0", "absent", "-"].contains) else {
           unreadable += 1
           continue
         }
@@ -111,15 +150,17 @@ public struct ProbeSummary: Sendable {
           if slept > 1_000_000_000 { timeline.append((at, "slept \(Self.seconds(slept))")) }
         }
         lastTick = (uptime, continuous)
+        let window = windows.indices.last.flatMap { windows[$0].process == process ? $0 : nil }
+        if let window { windows[window].statusReads += 1 }
         for (permission, state) in zip(Permission.allCases, read) where states[permission] != state
         {
           states[permission] = state
           timeline.append((at, "\(permission.rawValue) status reads \(state.rawValue)"))
-          if let last = windows.indices.last, windows[last].statusChange[permission] == nil,
-            let before = windows[last].statesAtMark[permission], before != state
+          if let window, windows[window].statusChange[permission] == nil,
+            let before = windows[window].statesAtMark[permission], before != state
           {
-            windows[last].statusChange[permission] = StatusChange(
-              after: at - windows[last].start, state: state)
+            windows[window].statusChange[permission] = StatusChange(
+              after: at - windows[window].start, state: state)
           }
         }
         for (index, name) in ["lock key", "console key"].enumerated()
@@ -144,9 +185,13 @@ public struct ProbeSummary: Sendable {
     }
     let sorted = reads.sorted()
     if let worst = sorted.last {
+      // An even count has two middle reads, and the median lies halfway between them.
+      let middle = sorted.count / 2
+      let median =
+        sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
       out.append(
         "session reads on the main actor: \(sorted.count), median "
-          + "\(Self.milliseconds(sorted[sorted.count / 2])), worst \(Self.milliseconds(worst))")
+          + "\(Self.milliseconds(median)), worst \(Self.milliseconds(worst))")
     } else {
       out.append("session reads on the main actor: none")
     }
@@ -157,17 +202,22 @@ public struct ProbeSummary: Sendable {
           + "\(ticks.over200ms) over 200 ms, \(ticks.over300ms) over 300 ms")
     }
     for window in windows {
-      out.append("after \(window.mark) at \(Self.seconds(window.start)):")
+      let confirmed = window.confirmed.map { ", confirmed \(Self.seconds($0)) later" } ?? ""
+      out.append("after \(window.mark) at \(Self.seconds(window.start))\(confirmed):")
+      let from = window.confirmed == nil ? "after" : "after the confirmation"
       for permission in Permission.allCases {
         let count = window.deliveries[permission] ?? 0
-        let last = window.lastDelivery[permission].map { ", last \(Self.seconds($0)) after" } ?? ""
-        let status =
-          window.statusChange[permission].map {
-            "status reads \($0.state.rawValue) after \(Self.seconds($0.after))"
-          } ?? "status unchanged"
-        out.append(
+        let last =
+          window.lastDelivery[permission].map { ", last \(Self.seconds($0)) \(from)" } ?? ""
+        var line =
           "  \(permission.rawValue): \(count) deliveries\(last), "
-            + "\(window.failures[permission] ?? 0) failures, \(status)")
+          + "\(window.failures[permission] ?? 0) failures, \(window.status(of: permission))"
+        if window.confirmed != nil {
+          line +=
+            ", \(window.deliveriesBeforeConfirmation[permission] ?? 0) deliveries and "
+            + "\(window.failuresBeforeConfirmation[permission] ?? 0) failures before the confirmation"
+        }
+        out.append(line)
       }
     }
     out.append("timeline:")
@@ -185,6 +235,29 @@ public struct ProbeSummary: Sendable {
   }
 }
 
+extension ProbeSummary.Window {
+  /// Moves what arrived so far to the counts before the confirmation, which came `nanoseconds`
+  /// after the mark.
+  fileprivate mutating func confirm(after nanoseconds: Int64) {
+    confirmed = nanoseconds
+    deliveriesBeforeConfirmation = deliveries
+    failuresBeforeConfirmation = failures
+    deliveries = [:]
+    failures = [:]
+    lastDelivery = [:]
+  }
+
+  /// A status that was not read before the mark, or not read after it, is reported as such, not
+  /// as unchanged.
+  fileprivate func status(of permission: Permission) -> String {
+    if let change = statusChange[permission] {
+      return "status reads \(change.state.rawValue) after \(ProbeSummary.seconds(change.after))"
+    }
+    if statesAtMark[permission] == nil { return "status not read before the mark" }
+    return statusReads == 0 ? "status not read after the mark" : "status unchanged"
+  }
+}
+
 extension ProbeSummary.Ticks {
   fileprivate mutating func add(gap: Int64) {
     longestGap = max(longestGap, gap)
@@ -198,5 +271,30 @@ extension ProbeSummary.Spans {
     count += 1
     longest = max(longest, span)
     if span > 1_000_000 { over1ms += 1 }
+  }
+}
+
+/// The lines the probe mode writes. Each holds the uptime and continuous clocks in nanoseconds,
+/// then its text, and ends in a newline.
+public enum ProbeLine {
+  public static func line(uptime: Int64, continuous: Int64, _ text: String) -> String {
+    "\(uptime) \(continuous) \(text)\n"
+  }
+
+  /// A tick with the four states in the order of `Permission.allCases` and the session's lock and
+  /// console keys. The clocks are read first, so a slow status or session read cannot move the
+  /// tick's time. A key reads `1`, `0`, or `absent` when the session dictionary lacks it. Both read
+  /// `-` when there is no session.
+  public static func tick(
+    clocks: () -> (uptime: Int64, continuous: Int64), states: () -> [PermissionState],
+    keys: () -> (locked: Bool?, onConsole: Bool?)?
+  ) -> String {
+    let now = clocks()
+    let read = states().map(\.rawValue).joined(separator: " ")
+    let flags = keys().map { [$0.locked, $0.onConsole] }.map { session in
+      session.map { $0.map { $0 ? "1" : "0" } ?? "absent" }
+    }
+    let text = "tick \(read) \((flags ?? ["-", "-"]).joined(separator: " "))"
+    return line(uptime: now.uptime, continuous: now.continuous, text)
   }
 }

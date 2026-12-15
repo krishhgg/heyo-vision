@@ -8,7 +8,7 @@
 # docs/privacy.md says what the log holds.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd -P "$(dirname "$0")/.." && pwd)
 NAME=$(sed -n 's/^APP_DISPLAY_NAME *= *//p' "$ROOT/Config/Product.xcconfig")
 APP="$ROOT/build/Build/Products/Debug/$NAME.app"
 while [ $# -gt 0 ]; do
@@ -33,10 +33,15 @@ BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$PLIST")
 exec 9>"/tmp/$BUNDLE_ID.verify.lock"
 lockf -s -t 0 9 || { echo "a verify or probe run holds the lock" >&2; exit 2; }
 
-mkdir -p "$ROOT/.local/probe"
-LOG="$ROOT/.local/probe/$(date +%Y%m%d-%H%M%S).log"
-(umask 077 && : >"$LOG")
+# The log goes beneath .local/probe/, which git ignores. The folder must not lead elsewhere
+# through a symlink, and the app refuses a log anywhere else.
+PROBE=$ROOT/.local/probe
+mkdir -p "$PROBE" || { echo "cannot make $PROBE" >&2; exit 2; }
+[ "$(cd -P "$PROBE" && pwd)" = "$PROBE" ] || { echo "$PROBE leads elsewhere" >&2; exit 2; }
+LOG="$PROBE/$(date +%Y%m%d-%H%M%S).log"
+(umask 077 && : >"$LOG") || { echo "cannot make $LOG" >&2; exit 2; }
 PID=
+LAUNCH=
 
 # Prints the pid of the process whose command line is exactly $1, waiting up to 10 seconds.
 find_pid() {
@@ -58,8 +63,9 @@ find_pid() {
 start_probe() {
   local args=(--probe "$LOG" "$@") watching
   watching=$(grep -c ' phase watch$' "$LOG" || true)
-  open -n -g "$APP" --args "${args[@]}" 9>&- || { echo "open failed" >&2; exit 2; }
-  PID=$(find_pid "$EXEC ${args[*]}") || exit 2
+  LAUNCH="$EXEC ${args[*]}"
+  open -n -g "$APP" --args "${args[@]}" 9>&- || { LAUNCH=; echo "open failed" >&2; exit 2; }
+  PID=$(find_pid "$LAUNCH") || exit 2
   for _ in $(seq 600); do
     [ "$(grep -c ' phase watch$' "$LOG" || true)" -le "$watching" ] || return 0
     kill -0 "$PID" 2>/dev/null || { echo "the probe quit before its watch phase" >&2; exit 2; }
@@ -69,15 +75,36 @@ start_probe() {
   exit 2
 }
 
+# Stops the probe and waits until it is gone, with SIGKILL when SIGTERM has not ended it within 5
+# seconds. LAUNCH holds the probe's command line from just before `open`, so a probe whose pid is
+# not known yet is found by it.
 stop_probe() {
+  if [ -z "$PID" ] && [ -n "$LAUNCH" ]; then
+    PID=$(find_pid "$LAUNCH" 2>/dev/null) || true
+  fi
+  LAUNCH=
   [ -n "$PID" ] || return 0
-  kill -TERM "$PID" 2>/dev/null || true
-  for _ in $(seq 50); do
-    kill -0 "$PID" 2>/dev/null || return 0
-    sleep 0.1
+  local signal
+  for signal in TERM KILL; do
+    kill -"$signal" "$PID" 2>/dev/null || true
+    for _ in $(seq 50); do
+      kill -0 "$PID" 2>/dev/null || { PID=; return 0; }
+      sleep 0.1
+    done
   done
+  echo "cannot stop the probe with pid $PID" >&2
+  return 2
 }
-trap stop_probe EXIT
+
+# On any exit, and on INT and TERM, the probe stops before the lock goes with the shell.
+cleanup() {
+  local status=$?
+  stop_probe || status=2
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Tells the person what to do in step $1. The script never changes a setting itself.
 instructions() {
@@ -97,9 +124,8 @@ instructions() {
         accessibility) pane=Accessibility ;;
         inputMonitoring) pane="Input Monitoring" ;;
       esac
-      echo "In System Settings, Privacy and Security, $pane, turn off $NAME. If macOS offers to"
-      echo "quit the app, choose Later. The probe then watches for 20 seconds."
-      if [ "$1" = revoke-inputMonitoring ]; then echo "Press Shift a few times during them."; fi
+      echo "Open System Settings, Privacy and Security, $pane, and find $NAME there, but leave"
+      echo "it on. The script marks the start of the step before it asks you to turn it off."
       ;;
   esac
 }
@@ -130,7 +156,13 @@ for step in lock switch sleep revoke-camera revoke-screenRecording revoke-access
   "$EXEC" --mark "$LOG" --name "$step" 9>&-
   case $step in
     revoke-*)
+      # Deliveries between the mark and the confirmation count apart from the step's window,
+      # because the setting changed somewhere in between.
+      echo "Now turn off $NAME. If macOS offers to quit the app, choose Later."
       read -r -p "Press Return once the setting is off. " _
+      "$EXEC" --mark "$LOG" --name "$step" --confirmed 9>&-
+      echo "The probe now watches for 20 seconds."
+      if [ "$step" = revoke-inputMonitoring ]; then echo "Press Shift a few times during them."; fi
       sleep 20
       ;;
     *) read -r -p "Press Return when the step is done. " _ ;;
@@ -148,4 +180,4 @@ echo "Summary of $LOG, with times from the probe's start at $START:"
 echo
 echo "Dark wakes since the start, from pmset:"
 pmset -g log | awk -v start="$START" '$1 " " $2 >= start && /DarkWake/' | cut -c1-120 |
-  tail -n 20 | grep . || echo "none"
+  grep . || echo "none"
