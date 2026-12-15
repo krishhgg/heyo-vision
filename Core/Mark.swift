@@ -2,7 +2,8 @@
 ///
 /// A mark is a record of its own and points to the decision record by identifier, so it can come
 /// later and never changes that record. The mark record's time is when the mark was given.
-/// Neither `Mark` nor `Verdict` is `Codable`, so neither can sit inside a decision input.
+/// Neither `Mark` nor `Verdict` is `Codable`, and nor is `Record`, so none of them can be a field
+/// of a decision input.
 public struct Mark: RecordPayload {
   public static let kind = "mark"
 

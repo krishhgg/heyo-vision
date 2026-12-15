@@ -23,7 +23,7 @@ struct DailyCountsTests {
   @Test func countsARecordOnTheDayOfItsLocalTime() throws {
     // At 23:59:59.999 in Los Angeles it is already the next day in UTC.
     let zone = try #require(TimeZone(identifier: "America/Los_Angeles"))
-    let boundary = DayBoundary(calendar: gregorian, timeZone: zone)
+    let boundary = DayBoundary(timeZone: zone)
     let start = try midnight(zone, 2026, 12, 15)
     let days = [Day: DailyCounts]()
       .adding(gapRecord(at: start.addingTimeInterval(-0.001)), boundary: boundary)
@@ -35,7 +35,7 @@ struct DailyCountsTests {
 
   @Test func splitsCaptureAtMidnight() throws {
     let zone = try #require(TimeZone(identifier: "Europe/Berlin"))
-    let boundary = DayBoundary(calendar: gregorian, timeZone: zone)
+    let boundary = DayBoundary(timeZone: zone)
     let start = try midnight(zone, 2026, 12, 15)
     let days = [Day: DailyCounts]()
       .adding(
@@ -53,7 +53,7 @@ struct DailyCountsTests {
   @Test(arguments: [(3, 8, 23.0), (11, 1, 25.0)])
   func countsTheHoursOfADaylightSavingDay(month: Int, day: Int, hours: Double) throws {
     let zone = try #require(TimeZone(identifier: "America/New_York"))
-    let boundary = DayBoundary(calendar: gregorian, timeZone: zone)
+    let boundary = DayBoundary(timeZone: zone)
     let start = try midnight(zone, 2026, month, day)
     let end = try midnight(zone, 2026, month, day + 1)
     let days = [Day: DailyCounts]().adding(
@@ -62,5 +62,24 @@ struct DailyCountsTests {
     #expect(days[Day(year: 2026, month: month, day: day)]?.captureSeconds[.screen] == hours * 3600)
     #expect(days[Day(year: 2026, month: month, day: day + 1)]?.captureSeconds[.screen] == 3600)
     #expect(days.count == 3)
+  }
+
+  @Test func splitsCaptureAcrossSeveralMidnights() throws {
+    let zone = try #require(TimeZone(identifier: "Asia/Kolkata"))
+    let boundary = DayBoundary(timeZone: zone)
+    #expect(boundary.calendar.identifier == .gregorian)
+    let start = try midnight(zone, 2026, 12, 30)
+    let days = [Day: DailyCounts]()
+      .adding(
+        capture: .input, from: start.addingTimeInterval(-60),
+        until: start.addingTimeInterval(3 * 86_400 + 30), boundary: boundary
+      )
+      .adding(capture: .gaze, from: start, until: start, boundary: boundary)
+    #expect(days[Day(year: 2026, month: 12, day: 29)]?.captureSeconds == [.input: 60])
+    #expect(days[Day(year: 2026, month: 12, day: 30)]?.captureSeconds == [.input: 86_400])
+    #expect(days[Day(year: 2026, month: 12, day: 31)]?.captureSeconds == [.input: 86_400])
+    #expect(days[Day(year: 2027, month: 1, day: 1)]?.captureSeconds == [.input: 86_400])
+    #expect(days[Day(year: 2027, month: 1, day: 2)]?.captureSeconds == [.input: 30])
+    #expect(days.count == 5)
   }
 }

@@ -28,13 +28,26 @@ public struct RecordTime: Codable, Hashable, Sendable {
   public var monotonic: MonotonicTime
   public var wallMilliseconds: Int64
 
+  /// Milliseconds from 1970 to Foundation's reference date, the start of 2001.
+  private static let referenceDate: Int64 = 978_307_200_000
+
+  /// Keeps the last whole millisecond that is not after `date`. The sum is done from the
+  /// reference date, where `Date` is exact, and corrected by one where the multiplication rounds,
+  /// so an instant just before midnight stays on its day and `date` reads back to the same value.
   public init(boot: UUID, monotonic: MonotonicTime, date: Date) {
     self.boot = boot
     self.monotonic = monotonic
-    wallMilliseconds = Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
+    let seconds = date.timeIntervalSinceReferenceDate
+    var milliseconds = Int64((seconds * 1000).rounded(.down))
+    if Double(milliseconds) / 1000 > seconds {
+      milliseconds -= 1
+    } else if Double(milliseconds + 1) / 1000 <= seconds {
+      milliseconds += 1
+    }
+    wallMilliseconds = milliseconds + Self.referenceDate
   }
 
   public var date: Date {
-    Date(timeIntervalSince1970: Double(wallMilliseconds) / 1000)
+    Date(timeIntervalSinceReferenceDate: Double(wallMilliseconds - Self.referenceDate) / 1000)
   }
 }

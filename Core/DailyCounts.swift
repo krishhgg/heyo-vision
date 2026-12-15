@@ -1,18 +1,22 @@
 import Foundation
 
-/// A calendar day, such as 2026-12-15, in the time zone of the `DayBoundary` that named it.
+/// A day of the Gregorian calendar, such as 2026-12-15, in the time zone of the `DayBoundary`
+/// that named it.
 public struct Day: Codable, Hashable, Sendable {
   public var year: Int
   public var month: Int
   public var day: Int
 }
 
-/// Where one day ends and the next begins: a calendar and the time zone its midnight falls in.
+/// Where one day ends and the next begins: midnight in a time zone.
+///
+/// The calendar is always Gregorian. A `Day` keeps only a year, a month and a day, and other
+/// calendars have leap months that would give two different days the same three numbers.
 public struct DayBoundary: Sendable {
   public let calendar: Calendar
 
-  public init(calendar: Calendar, timeZone: TimeZone) {
-    var calendar = calendar
+  public init(timeZone: TimeZone) {
+    var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = timeZone
     self.calendar = calendar
   }

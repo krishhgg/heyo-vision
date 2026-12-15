@@ -50,7 +50,8 @@ struct RecordTests {
     #expect(try roundTrip(record("counts-1", counts)) == record("counts-1", counts))
   }
 
-  @Test func encodesAMarkToFixedJSON() throws {
+  // The bytes of a schema 1 record. A later schema keeps this test and still reads them.
+  @Test func writesAndReadsAMarkAsFixedJSON() throws {
     let mark = record("mark-1", Mark(marking: probe, verdict: .yes))
     let json = String(decoding: try RecordCoding.encode(mark), as: UTF8.self)
     let expected =
@@ -59,6 +60,26 @@ struct RecordTests {
       + #""monotonic":{"nanoseconds":5000000000},"wallMilliseconds":1797292805000},"#
       + #""version":{"appBuild":"7","schema":1}}"#
     #expect(json == expected)
+    #expect(try RecordCoding.decode(Mark.self, from: Data(expected.utf8)) == mark)
+  }
+
+  @Test func keepsTheLastMillisecondNotAfterADate() {
+    // 2026-12-15 00:00 UTC, counted from Foundation's reference date.
+    let midnight = 818_985_600.0
+    let wall = { (seconds: Double) in
+      RecordTime(
+        boot: boot, monotonic: MonotonicTime(nanoseconds: 0),
+        date: Date(timeIntervalSinceReferenceDate: seconds))
+    }
+    #expect(wall(midnight).wallMilliseconds == 1_797_292_800_000)
+    #expect(wall(midnight.nextDown).wallMilliseconds == 1_797_292_799_999)
+    #expect(wall(-0.0005).wallMilliseconds == 978_307_199_999)
+    // Reading a record's date and writing it again gives the same millisecond.
+    for offset in stride(from: Int64(-5000), through: 5000, by: 1) {
+      var time = wall(midnight)
+      time.wallMilliseconds += offset * 7919 + offset
+      #expect(wall(time.date.timeIntervalSinceReferenceDate) == time)
+    }
   }
 
   @Test func stopsAtASchemaItCannotRead() {
@@ -81,9 +102,11 @@ struct RecordTests {
   }
 
   @Test func keepsMarksOutOfDecisionInputs() {
-    // A decision input must be Codable. If Mark or Verdict became Codable, a decision input could
-    // hold a mark field and still compile.
-    let types: [Any.Type] = [Mark.self, Mark.Verdict.self]
+    // A decision input must be Codable. If one of these types became Codable, a decision input
+    // could hold a mark, or a record that carries one, and still compile.
+    let types: [Any.Type] = [
+      Mark.self, Mark.Verdict.self, Record<Mark>.self, Record<Probe>.self,
+    ]
     for type in types {
       #expect(!(type is any Encodable.Type))
       #expect(!(type is any Decodable.Type))
