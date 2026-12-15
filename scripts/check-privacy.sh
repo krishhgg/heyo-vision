@@ -56,22 +56,22 @@ check_source() {
 # app's own ModelClient framework.
 check_binaries() {
   local list=$WORK/binaries syms=$WORK/symbols hits=$WORK/hits bin kind status found=0 count=0
-  local core=$1/libCore.a
+  local root=$1 core
+  while [[ $root == */ && $root != / ]]; do root=${root%/}; done
+  core=$root/libCore.a
   local exempt='^[^/]+\.app/Contents/Frameworks/ModelClient\.framework/(Versions/[^/]+/)?ModelClient$'
-  [ -d "$1" ] || { echo "no products folder at $1" >&2; return 2; }
+  [ -d "$root" ] || { echo "no products folder at $root" >&2; return 2; }
   printf '%s\0' "$core" >"$list"
-  find -L "$1" -type f -path '*.app/*' -print0 >>"$list" || return 2
+  find -L "$root" -type f -path '*.app/*' -print0 >>"$list" || return 2
   while IFS= read -r -d '' bin; do
-    [[ ${bin#"$1"/} =~ $exempt ]] && continue
+    [[ ${bin#"$root"/} =~ $exempt ]] && continue
     [ -f "$bin" ] && [ -r "$bin" ] || { echo "cannot read $bin" >&2; return 2; }
     kind=$(file -b "$bin") || { echo "file cannot read $bin" >&2; return 2; }
-    case $kind in
-      *Mach-O* | *"ar archive"*) ;;
-      *)
-        [ "$bin" != "$core" ] || { echo "libCore.a is not an archive" >&2; return 2; }
-        continue
-        ;;
-    esac
+    if [ "$bin" = "$core" ]; then
+      [[ $kind == *"ar archive"* ]] || { echo "libCore.a is not an archive" >&2; return 2; }
+    elif [[ $kind != *Mach-O* && $kind != *"ar archive"* ]]; then
+      continue
+    fi
     count=$((count + 1))
     nm -arch all -a "$bin" >"$syms" 2>/dev/null || { echo "nm cannot read $bin" >&2; return 2; }
     [ "$bin" != "$core" ] || [ -s "$syms" ] || { echo "libCore.a has no symbols" >&2; return 2; }
@@ -91,7 +91,7 @@ check_binaries() {
       cat "$hits" >&2
     fi
   done <"$list"
-  [ "$count" -ge 2 ] || { echo "no app executable in $1" >&2; return 2; }
+  [ "$count" -ge 2 ] || { echo "no app executable in $root" >&2; return 2; }
   return $found
 }
 
@@ -219,6 +219,7 @@ self_test() {
 
   expect 0 "clean source passes" check_source "$REPO"
   expect 0 "clean binaries pass, and ModelClient may use the network" check_binaries "$PRODUCTS"
+  expect 0 "a products path with a trailing slash passes too" check_binaries "$PRODUCTS//"
   expect 0 "source, docs, config, fixtures and the asset catalog pass" check_files "$REPO"
 
   rejects_source "URLSession in source fails" 'let s = URLSession.shared'
@@ -264,6 +265,8 @@ self_test() {
   rm -f "$app/Resources/blob"
   : >"$PRODUCTS/libCore.a"
   expect 2 "an empty libCore.a is an error, not a pass" check_binaries "$PRODUCTS"
+  cp "$SELF_TEST_DIR/clean.dylib" "$PRODUCTS/libCore.a"
+  expect 2 "a libCore.a that is not an archive is an error" check_binaries "$PRODUCTS"
   cp "$SELF_TEST_DIR/libclean.a" "$PRODUCTS/libCore.a"
   expect 2 "a failing otool is an error, not a pass" without otool check_binaries "$PRODUCTS"
   expect 2 "a failing nm is an error, not a pass" without nm check_binaries "$PRODUCTS"
