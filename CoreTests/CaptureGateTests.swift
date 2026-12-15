@@ -264,6 +264,16 @@ struct ExclusionListTests {
     #expect(list.excludes(id))
   }
 
+  @Test(arguments: [
+    "com.keepassium.ios", "com.keepassium.intune", "app.padloc", "org.keepassx.keepassx",
+    "password.gorilla", "com.agilebits.onepassword4", "com.agilebits.onepassword-osx",
+  ])
+  func eachLaterPasswordManagerStopsEveryStream(_ id: String) {
+    #expect(list.excludes(id))
+    let decision = CaptureGate.decide(conditions { $0.frontmostApp = .known(id) })
+    #expect(decision.stops == everyStream(.excludedApp))
+  }
+
   @Test func defaultsAreDistinctWhateverTheirCase() {
     let lowered = ExclusionList.defaults.map { $0.lowercased() }
     #expect(Set(lowered).count == lowered.count)

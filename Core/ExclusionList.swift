@@ -13,6 +13,8 @@ public struct ExclusionList: Equatable, Sendable {
     "com.apple.notificationcenterui",
     "com.1password.1password",  // 1Password 8
     "com.agilebits.onepassword7",  // 1Password 7
+    "com.agilebits.onepassword4",  // 1Password 4
+    "com.agilebits.onepassword-osx",  // An older 1Password release
     "com.bitwarden.desktop",
     "com.dashlane.Dashlane",
     "com.dashlane.dashlanephonefinal",
@@ -20,6 +22,9 @@ public struct ExclusionList: Equatable, Sendable {
     "com.lastpass.LastPass",
     "org.keepassxc.keepassxc",
     "org.keepassx.keepassxc",  // Older KeePassXC releases
+    "org.keepassx.keepassx",  // KeePassX
+    "com.keepassium.ios",  // KeePassium and KeePassium Pro
+    "com.keepassium.intune",  // KeePassium for Intune
     "in.sinew.Enpass-Desktop",
     "com.keepersecurity.passwordmanager",
     "com.nordsec.nordpass",
@@ -39,6 +44,8 @@ public struct ExclusionList: Equatable, Sendable {
     "org.qtpass",  // QtPass
     "app.rowel.desktop",  // Rowel
     "com.dswiss.securesafe.sync",  // SecureSafe
+    "app.padloc",  // Padloc
+    "password.gorilla",  // Password Gorilla
   ]
 
   private let ids: Set<String>
