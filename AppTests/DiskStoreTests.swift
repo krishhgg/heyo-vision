@@ -70,29 +70,35 @@ private func withRoot(_ body: (URL) async throws -> Void) async throws {
   }
 }
 
-private func makeStore(_ root: URL, zone: TimeZone = utc) async throws -> DiskStore {
-  try await DiskStore(
-    root: root, boundary: DayBoundary(timeZone: zone), kinds: [CaptureGap.self, Probe.self])
+private let standardKinds: [any RecordPayload.Type] = [CaptureGap.self, Probe.self]
+
+private func makeStore(
+  _ root: URL, zone: TimeZone = utc, kinds: [any RecordPayload.Type] = standardKinds
+) async throws -> DiskStore {
+  try await DiskStore(root: root, boundary: DayBoundary(timeZone: zone), kinds: kinds)
 }
 
 /// Opens a store at `root`. A store released just before can hold the root for a moment longer,
 /// until the runtime drops its last reference, so this waits up to two seconds for the lock.
-private func open(_ root: URL, zone: TimeZone = utc) async throws -> DiskStore {
+private func open(
+  _ root: URL, zone: TimeZone = utc, kinds: [any RecordPayload.Type] = standardKinds
+) async throws -> DiskStore {
   for _ in 0..<200 {
     do {
-      return try await makeStore(root, zone: zone)
+      return try await makeStore(root, zone: zone, kinds: kinds)
     } catch StoreError.rootInUse {
       try await Task.sleep(for: .milliseconds(10))
     }
   }
-  return try await makeStore(root, zone: zone)
+  return try await makeStore(root, zone: zone, kinds: kinds)
 }
 
 /// Opens a store at `root`, runs `body` with it and releases it.
 private func reopening(
-  _ root: URL, zone: TimeZone = utc, _ body: (DiskStore) async throws -> Void
+  _ root: URL, zone: TimeZone = utc, kinds: [any RecordPayload.Type] = standardKinds,
+  _ body: (DiskStore) async throws -> Void
 ) async throws {
-  try await body(try await open(root, zone: zone))
+  try await body(try await open(root, zone: zone, kinds: kinds))
 }
 
 /// Runs `body` with a store in a fresh temporary folder.
@@ -165,6 +171,52 @@ private func replaceNumbers(_ value: Int, with replacement: Int, in url: URL) th
   let object = walk(try JSONSerialization.jsonObject(with: readFile(url)))
   try fileManager.removeItem(at: url)
   try JSONSerialization.data(withJSONObject: object).write(to: url)
+}
+
+/// The entry at `url` as it is, without following a symlink.
+private func entryStatus(_ url: URL) throws -> stat {
+  var status = stat()
+  guard lstat(url.path, &status) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno)!) }
+  return status
+}
+
+/// Puts an entry of the named type at `url`. A link points at, or shares the file of, `target`.
+private func place(_ type: String, at url: URL, target: URL) throws {
+  switch type {
+  case "folder": try fileManager.createDirectory(at: url, withIntermediateDirectories: false)
+  case "symlink": try fileManager.createSymbolicLink(at: url, withDestinationURL: target)
+  case "fifo": guard mkfifo(url.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+  default: try fileManager.linkItem(at: target, to: url)
+  }
+}
+
+/// Creates a chain of `depth` folders named `a` inside `folder`, through descriptors, because the
+/// chain's path is longer than a path may be.
+private func nest(_ depth: Int, in folder: URL) throws {
+  var descriptor = Darwin.open(folder.path, O_RDONLY | O_DIRECTORY)
+  for _ in 0..<depth {
+    guard descriptor >= 0, mkdirat(descriptor, "a", 0o700) == 0 else { throw POSIXError(.EIO) }
+    let child = openat(descriptor, "a", O_RDONLY | O_DIRECTORY)
+    close(descriptor)
+    descriptor = child
+  }
+  close(descriptor)
+}
+
+/// Removes a chain that `nest` made, one level at a time from the top, since `FileManager` cannot
+/// reach its bottom.
+private func removeNest(in folder: URL) throws {
+  let base = Darwin.open(folder.path, O_RDONLY | O_DIRECTORY)
+  defer { close(base) }
+  while true {
+    let first = openat(base, "a", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    guard first >= 0 else { return }
+    let deeper = renameat(first, "a", base, "next") == 0
+    close(first)
+    guard unlinkat(base, "a", AT_REMOVEDIR) == 0 else { throw POSIXError(.EIO) }
+    if !deeper { return }
+    guard renameat(base, "next", base, "a") == 0 else { throw POSIXError(.EIO) }
+  }
 }
 
 private let emptyLayout = ["captured", "logs", "staging"]
@@ -776,10 +828,142 @@ struct DiskStoreTests {
       #expect(try await store.dailyCounts().value[december15]?.records == ["captureGap": 200])
     }
   }
+  @Test(arguments: ["symlink", "fifo", "hard link"])
+  func removesWhateverIsAtStagingWithoutFollowingIt(entry: String) async throws {
+    try await withTemporaryFolder { outside in
+      let folder = outside.appending(path: "folder")
+      try fileManager.createDirectory(at: folder, withIntermediateDirectories: false)
+      try Data("keep".utf8).write(to: folder.appending(path: "keep"))
+      let file = outside.appending(path: "file")
+      try Data("keep".utf8).write(to: file)
+      try setMode(0o644, of: file)
+      try await withRoot { root in
+        try await reopening(root) { _ in }
+        let staging = root.appending(path: "staging")
+        try fileManager.removeItem(at: staging)
+        try place(entry, at: staging, target: entry == "hard link" ? file : folder)
+        try await reopening(root) { _ in }
+        #expect(try entryStatus(staging).st_mode & S_IFMT == S_IFDIR)
+        #expect(try fileManager.contentsOfDirectory(atPath: staging.path) == [])
+      }
+      #expect(try readFile(folder.appending(path: "keep")) == Data("keep".utf8))
+      #expect(try readFile(file) == Data("keep".utf8))
+      #expect(try entryStatus(file).st_mode & 0o777 == 0o644)
+    }
+  }
+
+  @Test(arguments: ["captured", "logs", "staging"])
+  func refusesAFolderTreeDeeperThanItsLayout(under name: String) async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
+      let folder = root.appending(path: name)
+      try nest(1_200, in: folder)
+      let deepest = name + String(repeating: "/a", count: 8)
+      await #expect(throws: StoreError.unsupportedEntry(deepest)) { try await open(root) }
+      try removeNest(in: folder)
+      try await reopening(root) { store in
+        let read = try await store.records(CaptureGap.self)
+        #expect(read.value.count == 1)
+      }
+    }
+  }
+
+  @Test func refusesAFileWithAnotherLinkAndLeavesItAlone() async throws {
+    try await withTemporaryFolder { outside in
+      let target = outside.appending(path: "notes.txt")
+      try Data("outside".utf8).write(to: target)
+      try setMode(0o644, of: target)
+      try await withRoot { root in
+        try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
+        let link = root.appending(path: "logs/2026-12-15/notes.txt")
+        try fileManager.linkItem(at: target, to: link)
+        await #expect(throws: StoreError.unsupportedEntry("logs/2026-12-15/notes.txt")) {
+          try await open(root)
+        }
+        try fileManager.removeItem(at: link)
+        try await reopening(root) { _ in }
+      }
+      #expect(try entryStatus(target).st_mode & 0o777 == 0o644)
+      #expect(try readFile(target) == Data("outside".utf8))
+    }
+  }
+
+  @Test func refusesAFIFOUnderTheRoot() async throws {
+    try await withRoot { root in
+      try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
+      let pipe = root.appending(path: "logs/2026-12-15/pipe")
+      try #require(mkfifo(pipe.path, 0o600) == 0)
+      await #expect(throws: StoreError.unsupportedEntry("logs/2026-12-15/pipe")) {
+        try await open(root)
+      }
+      try fileManager.removeItem(at: pipe)
+      try await reopening(root) { store in
+        let read = try await store.records(CaptureGap.self)
+        #expect(read.value.count == 1)
+      }
+    }
+  }
+
+  @Test func refusesARootThatAnotherProcessHolds() async throws {
+    try await withRoot { root in
+      try fileManager.createDirectory(at: root, withIntermediateDirectories: false)
+      let holder = try LockingProcess(root: root, waiting: true)
+      #expect(holder.answer() == "locked")
+      await #expect(throws: StoreError.rootInUse) { try await makeStore(root) }
+      try holder.release()
+      try await reopening(root) { _ in
+        let other = try LockingProcess(root: root, waiting: false)
+        #expect(other.answer() == "busy")
+      }
+    }
+  }
 }
 
 /// A kind whose name cannot be a file name.
 private struct BadKind: DecisionInput {
   static let kind = "../escape"
   var value: Int
+}
+
+/// A Perl process that takes the same `flock` on a root as the store. Waiting, it blocks until it
+/// has the lock, answers `locked` and holds the lock until its input closes. Not waiting, it tries
+/// once, answers `locked` or `busy` and exits.
+private struct LockingProcess {
+  let process = Process()
+  let input = Pipe()
+  let output = Pipe()
+
+  init(root: URL, waiting: Bool) throws {
+    let script = """
+      use Fcntl qw(:flock O_RDONLY);
+      $| = 1;
+      sysopen(my $root, $ARGV[0], O_RDONLY) or die "open: $!";
+      if ($ARGV[1] eq "try") { print flock($root, LOCK_EX | LOCK_NB) ? "locked\\n" : "busy\\n"; exit; }
+      flock($root, LOCK_EX) or die "flock: $!";
+      print "locked\\n";
+      <STDIN>;
+      """
+    process.executableURL = URL(filePath: "/usr/bin/perl")
+    process.arguments = ["-e", script, root.path, waiting ? "wait" : "try"]
+    process.standardInput = input
+    process.standardOutput = output
+    try process.run()
+  }
+
+  /// The first line the process writes. It waits for that line, or for the process to exit.
+  func answer() -> String {
+    var bytes = Data()
+    while !bytes.contains(UInt8(ascii: "\n")) {
+      let more = output.fileHandleForReading.availableData
+      if more.isEmpty { break }
+      bytes += more
+    }
+    return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .newlines)
+  }
+
+  /// Closes the process's input, so it lets go of the lock, and waits for it to exit.
+  func release() throws {
+    try input.fileHandleForWriting.close()
+    process.waitUntilExit()
+  }
 }

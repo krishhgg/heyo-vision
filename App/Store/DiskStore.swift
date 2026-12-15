@@ -6,7 +6,7 @@ import Foundation
 ///
 /// The store holds the root open and locked for its whole life, so a second store on the same
 /// root, in this process or another, fails to open until the first is released. Each open marks
-/// the root excluded from Time Machine, refuses a symlink or a special file anywhere under it,
+/// the root excluded from Time Machine, refuses an entry it does not support anywhere under it,
 /// and sets every folder to 0700 and every file to 0600. The logs and counts are read and
 /// written inside folders the store opened itself, never through a symlink. Every method runs on
 /// the actor without suspending, so two calls from different tasks run one after the other and
@@ -69,7 +69,9 @@ public actor DiskStore {
 
   /// Marks the root excluded from Time Machine, empties the staging folder, which also finishes a
   /// delete-all that a crash interrupted, sets private modes on everything under the root and
-  /// creates missing folders. A symlink or a special file anywhere under the root stops the open.
+  /// creates missing folders. Staging holds only drafts, so whatever entry is at its path goes
+  /// first, before anything is checked, and a symlink there is removed without being followed.
+  /// Anywhere else under the root, an unsupported entry stops the open.
   func prepare() throws {
     var url = root
     url.removeAllCachedResourceValues()
@@ -187,7 +189,9 @@ public enum StoreError: Error, Equatable {
   case destinationInsideStore
   /// Another store holds the root open.
   case rootInUse
-  /// A symlink, a special file, or a file where a folder belongs, at this path under the root.
+  /// A symlink, a special file, a file with more than one link, a file where a folder belongs, or
+  /// a folder too deep for any walk the store makes, at this path under the root. The store never
+  /// follows, reads or changes one.
   case unsupportedEntry(String)
 }
 

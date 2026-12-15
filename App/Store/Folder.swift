@@ -6,6 +6,10 @@ let newline = UInt8(ascii: "\n")
 /// follows a symlink, so the store reaches only folders it opened itself. The descriptor closes
 /// when the value is released.
 final class Folder {
+  /// How many levels of folders a walk opens below the folder it starts from. The store's own
+  /// layout is two levels deep, so a deeper folder is one the store did not make.
+  static let depthLimit = 8
+
   let descriptor: Int32
   /// The folder's path under the store's root, or a full path outside it, for error messages.
   let path: String
@@ -65,15 +69,15 @@ final class Folder {
     return names
   }
 
-  /// Opens the plain file `name`. A symlink, a folder or a special file is refused, and opening a
-  /// special file never blocks.
+  /// Opens the plain file `name`. A symlink, a folder, a special file or a file with more than one
+  /// link is refused, and opening a special file never blocks.
   func file(_ name: String, _ flags: Int32) throws -> FileHandle {
     let opened = openat(descriptor, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
     guard opened >= 0 else { throw failure(name) }
     let handle = FileHandle(fileDescriptor: opened, closeOnDealloc: true)
     var status = stat()
     guard fstat(opened, &status) == 0 else { throw failure(name) }
-    guard status.st_mode & S_IFMT == S_IFREG else {
+    guard status.st_mode & S_IFMT == S_IFREG, status.st_nlink == 1 else {
       throw StoreError.unsupportedEntry(subpath(name))
     }
     return handle
@@ -113,32 +117,35 @@ final class Folder {
     guard moved == 0 else { throw failure(name) }
   }
 
-  /// Removes the entry `name` and everything in it. A symlink is removed and never followed.
-  func remove(_ name: String) throws {
+  /// Removes the entry `name` and everything in it, down to `depth` levels of folders. A symlink
+  /// or a file with more than one link loses this name and is never followed or changed.
+  func remove(_ name: String, depth: Int = Folder.depthLimit) throws {
     guard let status = try status(of: name) else { return }
     let isFolder = status.st_mode & S_IFMT == S_IFDIR
     if isFolder {
+      guard depth > 0 else { throw StoreError.unsupportedEntry(subpath(name)) }
       if status.st_mode & 0o700 != 0o700 { try setMode(of: name, to: 0o700) }
       let child = try folder(name)
-      for entry in try child.names() { try child.remove(entry) }
+      for entry in try child.names() { try child.remove(entry, depth: depth - 1) }
     }
     guard unlinkat(descriptor, name, isFolder ? AT_REMOVEDIR : 0) == 0 else {
       throw failure(name)
     }
   }
 
-  /// Sets every folder inside this one to 0700 and every file to 0600, all the way down. A
-  /// symlink or a special file anywhere inside is refused.
-  func restrictModes() throws {
+  /// Sets every folder inside this one to 0700 and every file to 0600, down to `depth` levels of
+  /// folders. A symlink, a special file, a file with more than one link or a deeper folder is
+  /// refused before its mode changes.
+  func restrictModes(depth: Int = Folder.depthLimit) throws {
     for name in try names() {
       guard let status = try status(of: name) else { continue }
       let type = status.st_mode & S_IFMT
-      guard type == S_IFDIR || type == S_IFREG else {
+      guard type == S_IFDIR ? depth > 0 : type == S_IFREG && status.st_nlink == 1 else {
         throw StoreError.unsupportedEntry(subpath(name))
       }
       let mode: mode_t = type == S_IFDIR ? 0o700 : 0o600
       if status.st_mode & 0o7777 != mode { try setMode(of: name, to: mode) }
-      if type == S_IFDIR { try folder(name).restrictModes() }
+      if type == S_IFDIR { try folder(name).restrictModes(depth: depth - 1) }
     }
   }
 
