@@ -707,6 +707,47 @@ struct GateReadingsTests {
     #expect(readings.sessionIsDue(at: ms(10)))
   }
 
+  // Each measurement of the time slept is off by up to half of `measurementLimit`, so two
+  // moments with no sleep between them can differ by up to `measurementLimit`. A larger shrink
+  // is a bad measurement, and the readings are discarded.
+  @Test func aTimeSleptThatShrinksMoreThanTheMeasurementLimitDiscardsTheReadings() {
+    let limit = GateTime.measurementLimit.nanoseconds
+    let before: Int64 = 50_000_000
+    var readings = ready(at: ms(0, slept: 50))
+    readings.expect(
+      nil, at: GateTime(boot: bootA, nanoseconds: 1, sleptNanoseconds: before - limit))
+    let shrunk = GateTime(boot: bootA, nanoseconds: 2, sleptNanoseconds: before - 2 * limit - 1)
+    readings.expect(.unconfirmed, at: shrunk)
+  }
+
+  // The time slept drops and comes back. Coming back to a value it showed before is no evidence
+  // of a wake, so a sleep notice holds. Growth past the most it has shown is still a wake.
+  @Test func aReboundAfterABadMeasurementDoesNotEndASleepNotice() {
+    var readings = ready(at: ms(0, slept: 50))
+    readings.note(.willSleep, at: ms(10, slept: 50))
+    readings.expect(.sleep, at: ms(20, slept: 0))
+    readings.expect(.sleep, at: ms(30, slept: 50))
+    readings.expect(.unconfirmed, at: ms(40, slept: 60))
+  }
+
+  // Times this far apart never occur on a Mac, but arithmetic on them must not trap. The readings
+  // are uncertain, so they are discarded, and a sleep notice holds.
+  @Test(arguments: [
+    (Int64(-1), Int64(0), Int64.max, Int64(0)), (0, -1, 1, .max), (0, .max, 1, .min),
+  ])
+  func extremeTimesDiscardTheReadingsInsteadOfTrapping(
+    from: Int64, sleptFrom: Int64, to: Int64, sleptTo: Int64
+  ) {
+    var readings = GateReadings()
+    readings.readAll(at: GateTime(boot: bootA, nanoseconds: from, sleptNanoseconds: sleptFrom))
+    var asleep = readings
+    let later = GateTime(boot: bootA, nanoseconds: to, sleptNanoseconds: sleptTo)
+    readings.expect(.unconfirmed, at: later)
+    asleep.note(
+      .willSleep, at: GateTime(boot: bootA, nanoseconds: from, sleptNanoseconds: sleptFrom))
+    asleep.expect(.sleep, at: later)
+  }
+
   @Test func eachIntervalLeavesRoomBeforeItsReadingExpires() {
     #expect(GateReadings.readInterval * 3 <= GateReadings.maximumAge)
     #expect(GateReadings.permissionInterval * 3 <= GateReadings.permissionMaximumAge)

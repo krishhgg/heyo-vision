@@ -123,8 +123,9 @@ public struct PermissionTicket: Equatable, Sendable {
 /// that failed is kept until a newer reading replaces it, so it reports a fault even when it ran
 /// long. A sleep notice stops capture until there is evidence of a wake, and a lock holds until
 /// there is evidence of an unlock. Whether the session is on the console is a separate fact, and
-/// no reading of it adds or ends a lock. A wake discards every reading. Time going back discards
-/// every reading and keeps the sleep and the lock. A new boot discards everything.
+/// no reading of it adds or ends a lock. A wake discards every reading. Time going back, a time
+/// slept that shrinks and arithmetic that overflows discard every reading and keep the sleep and
+/// the lock. A new boot discards everything.
 public struct GateReadings: Equatable, Sendable {
   /// How long a known focus or lock reading stays current, counted from when its read started.
   public static let maximumAge = Duration.milliseconds(300)
@@ -161,11 +162,13 @@ public struct GateReadings: Equatable, Sendable {
   private var dictionaryLocked = false
   /// Goes up at every transition. A focus ticket from an earlier epoch is out of date.
   private var epoch = 0
-  /// Goes up at a wake, when time goes back and at a new boot. A permission ticket from an
+  /// Goes up whenever every reading is discarded and at a new boot. A permission ticket from an
   /// earlier one is out of date.
   private var permissionEpoch = 0
   private var serial = 0
   private var latest: GateTime?
+  /// The most time slept that this boot has shown. Only growth past it is a wake.
+  private var mostSlept: Int64 = .min
   private var lastApp: Reading<String>?
   private var lastTrusted: Bool?
   private var lastPaused: Bool?
@@ -310,10 +313,11 @@ public struct GateReadings: Equatable, Sendable {
     return Self.isYounger(than: maximumAge, timed.started, at: time) ? timed.reading : .unconfirmed
   }
 
+  /// An age too large to measure is not younger than anything.
   private static func isYounger(than limit: Duration, _ start: GateTime, at time: GateTime) -> Bool
   {
-    let age = time.nanoseconds - start.nanoseconds
-    return start.boot == time.boot && age >= 0 && age < limit.nanoseconds
+    let (age, overflow) = time.nanoseconds.subtractingReportingOverflow(start.nanoseconds)
+    return start.boot == time.boot && !overflow && age >= 0 && age < limit.nanoseconds
   }
 
   /// Sets `last` to `value` and says whether it held a different value before.
@@ -322,20 +326,28 @@ public struct GateReadings: Equatable, Sendable {
     return last.map { $0 != value } ?? false
   }
 
-  /// A new boot discards everything. Time going back discards every reading. Growth in the time
-  /// slept is a wake.
+  /// A new boot discards everything. Time going back, a time slept that shrinks by more than
+  /// two measurements can differ, and a change too large to measure discard every reading. Growth
+  /// in the time slept past the most it has shown is a wake, so a drop and a rebound are not.
   private mutating func observe(_ time: GateTime) {
-    defer { latest = time }
+    defer {
+      latest = time
+      mostSlept = max(mostSlept, time.sleptNanoseconds)
+    }
     guard let latest else { return }
+    let shrink = latest.sleptNanoseconds.subtractingReportingOverflow(time.sleptNanoseconds)
+    let growth = time.sleptNanoseconds.subtractingReportingOverflow(mostSlept)
     if latest.boot != time.boot {
       var fresh = GateReadings()
       fresh.epoch = epoch + 1
       fresh.permissionEpoch = permissionEpoch + 1
       fresh.serial = serial
       self = fresh
-    } else if time.nanoseconds < latest.nanoseconds {
+    } else if time.nanoseconds < latest.nanoseconds || shrink.overflow || growth.overflow
+      || shrink.partialValue > GateTime.measurementLimit.nanoseconds
+    {
       discardReadings()
-    } else if time.sleptNanoseconds - latest.sleptNanoseconds >= Self.wakeEvidence.nanoseconds {
+    } else if growth.partialValue >= Self.wakeEvidence.nanoseconds {
       wake()
     }
   }
