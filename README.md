@@ -36,6 +36,7 @@ Without extra setup the app is ad-hoc signed. That is enough to build and run, b
 - `App`: the menu-bar app.
 - `Fixtures`: synthetic test data, the only place outside the asset catalog where images, video or recorded input may be committed.
 - `docs`: the plan, decisions, status and privacy rules.
+- `AppTests`: tests for the disk store in `App/Store`. The bundle compiles the store's sources itself, so the tests never launch the app.
 
 ## License
 

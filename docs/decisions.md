@@ -87,3 +87,35 @@ The gate checks the list against the frontmost app and against the app that owns
 ## How the gap tracker orders decisions
 
 The tracker takes each decision with the time it took effect and returns each gap when it closes. A decision older than the newest one in the same boot is ignored, because the newer decision already describes the present. Decisions at the same instant apply in the order they arrive, which can write a gap of zero length. A gap never spans a boot. When a decision from a new boot arrives, the old boot's gaps close at the newest time seen in that boot, the last moment known. Feeding an unchanged decision moves that moment forward. No gap covers the time before the first decision of a launch, because the app was not watching. A flush at quit closes every open gap. A replay test in `CoreTests` runs a synthetic session through the gate and the tracker and checks that no secret keystroke reaches a stand-in buffer and that every stop leaves a gap with the right reason. Section 0, pull request 3.
+
+## The disk store is an actor in App
+
+`DiskStore` lives in `App/Store` and takes its root folder as a parameter, so tests use a temporary folder and the app will pass a folder inside its Application Support folder. It is an actor whose methods do their file work without suspending, so each call runs to the end before the next starts, two appends from different tasks cannot interleave, and no disk work runs on the main actor. Only one store at a time may use a root folder. The root is marked excluded from Time Machine when the store creates it, and the mark is read and set again every time the store opens. Folders are 0700 and files are 0600. Files are created with `open` and `O_EXCL`, so the store writes no temporary file outside its root. Section 0, pull request 4.
+
+## Logs are one file per kind per day
+
+A record is appended to `logs/<day>/<kind>.jsonl` as one line of JSON, exactly as `RecordCoding` writes it. The day is the local day of the record's wall clock under the store's `DayBoundary`, the same day the counts use, and its folder sits next to that day's `counts.json`. Reading one kind opens one file per day, a torn line can only affect one file, and the files read as plain text in an export. Kinds and item identifiers become file names, so the store accepts only letters, digits, dots, hyphens and underscores, starting with a letter or a digit. Section 0, pull request 4.
+
+## An append never changes bytes already written
+
+An append writes one whole line, newline included, at the end of the file in one call. If the app is killed partway, the file ends in a torn line. A reader skips a line that does not parse and counts it as damaged. The next append sees that the file does not end in a newline and writes one first, so the new record starts a line of its own and the torn bytes stay as they are. A line with a newer schema is skipped, counted as unread and left alone. Record logs are never rewritten and never swept, and only delete-all removes them. The store does not call `fsync`, so this holds when the app is killed. A power failure can still lose writes macOS had not yet put on disk, and no test covers that case. Section 0, pull request 4.
+
+## Counts are saved after the log and catch up with it
+
+Each day's `counts.json` holds the day's `DailyCounts` and, for each kind, how many bytes of that day's log the counts already include. It is written whole in the store's staging folder and renamed over the old file, so a reader finds the old counts or the new ones. An append writes the log first and the counts second. If the app dies between the two, the log runs past the saved length, and the next time the store loads that day's counts it reads those bytes and counts each line that parses with that kind and the current schema. So a day's record counts equal the number of lines a reader can read in that day's logs, and a crash never loses one or counts one twice. To check a line, the catch-up decodes only `kind` and `version.schema`. It builds no record. Capture seconds are in no log. A crash before the counts write loses that stretch, and a stretch over midnight is saved one day at a time, so a crash can keep one day's part and lose the next. Counts that a newer build wrote are left as they are and reported as unread, and appends on that day still write the log. A counts file that does not parse is rebuilt from the logs and loses its capture seconds. `Day` and `DailyCounts` gained public initializers, because the store builds an empty day and names days from folder names. Section 0, pull request 4.
+
+## A captured item's creation time lives in its own file
+
+Each captured context or answer is a folder, `captured/<id>/`, holding the bytes in a file named after the identifier and the `RecordTime` the caller gave in `created.json`. File dates are not used, because a copy, a restore or `touch` changes them without anyone noticing, while `created.json` changes only if someone edits it. The folder is built in the staging folder and renamed into place, so an item is either whole or absent. The sweep deletes an item when `Retention.isExpired` holds for that time. It also deletes an item whose creation time cannot be read, because nothing shows that the item is younger than 14 days. Section 0, pull request 4.
+
+## Export copies the store's own layout
+
+Export copies `logs/` and `captured/` into a new folder the caller names, which must not exist yet, and it never writes inside the store. A destination inside the store's root is refused. If a copy fails partway, the partial export is removed and the store is unchanged. Section 0, pull request 4.
+
+## Delete-all removes the store's folders and keeps the root
+
+Delete-all removes `logs/`, which holds the counts, and `captured/`. It first renames each one into the staging folder and then deletes the staging folder, and the store empties that folder every time it opens, so a delete-all that a crash interrupts finishes on the next open. The root folder, its backup exclusion and the settings in `UserDefaults` stay. The store removes only the folders it owns, so a mistaken root cannot lose anyone else's files. Section 0, pull request 4.
+
+## The store's tests compile its sources directly
+
+`AppTests` is a unit-test bundle with no host app. It compiles `App/Store` together with its tests and links `Core`, so CI never launches the menu-bar app. Files in `App/Store` may import only `Core` and Foundation. Section 0, pull request 4.

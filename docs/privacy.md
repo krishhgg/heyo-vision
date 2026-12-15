@@ -48,3 +48,7 @@ Nothing else is sent. Camera frames, raw gaze estimates, cursor paths, numeric l
 - Replay tests will feed synthetic secrets through the capture gate and the filter rules and check that nothing reaches the buffer or the logs. They arrive with the first input source and the screen filter, because nothing records yet. Today the gate's unit tests check its decision for each stop.
 
 `docs/decisions.md` lists what these checks cannot see. CI also runs `scripts/check-privacy.sh --self-test`, which plants one violation of each kind in a temporary folder and fails if the checks miss it.
+
+## Where the disk store writes
+
+`App/Store` holds the store for numeric logs, daily counts and captured contexts and answers. Nothing in the app uses it yet. It writes only under the root folder it is given, which it marks excluded from Time Machine on every open, with folders at 0700 and files at 0600. Its sweep deletes captured contexts and answers 336 hours after the creation time stored with each one. Record logs and counts are not swept. Export copies everything the store holds into a new folder the caller names. Delete-all removes everything the store wrote. `docs/decisions.md` describes the layout.
