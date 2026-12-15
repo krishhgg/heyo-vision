@@ -254,10 +254,10 @@ public struct GateReadings: Sendable {
   /// dictionary could not be copied. The read is current unless a notice that outdates session
   /// tickets came or every reading was discarded after it started, a read that started later has
   /// already been current, or it started at a time that was not usable or was before the newest
-  /// one. A read
-  /// that is not current may have sampled the dictionary before a notice. It can show a lock or a
-  /// session off the console. It neither confirms a lock notice nor ends a lock, and it does not
-  /// show the session on the console or end a resignation. Returns whether the read was current.
+  /// one. A read that is not current may have sampled the dictionary before a notice. It can show
+  /// a lock and nothing else. It neither confirms a lock notice nor ends a lock, it does not end a
+  /// resignation, and what it says of the console is not kept, so it neither replaces a newer
+  /// reading or notice nor puts off the next read. Returns whether the read was current.
   @discardableResult
   public mutating func finishSessionRead(
     _ ticket: SessionTicket, _ observation: SessionObservation?
@@ -275,11 +275,10 @@ public struct GateReadings: Sendable {
       if lockNotice == .confirmed { lockNotice = nil }
     case .unlocked, .offConsole, .unreadable: break
     }
-    if current { (resignedWithNoTime, sessionSerial) = (false, ticket.serial) }
-    if current || state.offConsole != .known(false) {
-      offConsole = Timed(reading: state.offConsole, started: ticket.started)
-    }
-    return current
+    guard current else { return false }
+    (resignedWithNoTime, sessionSerial) = (false, ticket.serial)
+    offConsole = Timed(reading: state.offConsole, started: ticket.started)
+    return true
   }
 
   /// Whether the lock state should be read again, because there is no reading or the one there is

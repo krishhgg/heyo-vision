@@ -1125,6 +1125,34 @@ struct GateReadingsTests {
     readings.expect(nil, at: ms(25))
   }
 
+  // The review's sequences. A session read starts, the session resigns, and the read finishes
+  // unreadable or off the console. It is not current, so it does not replace the resignation,
+  // which keeps its reason and its full age.
+  @Test(arguments: [nil, offConsole] as [SessionObservation?])
+  func aSessionReadThatIsNotCurrentDoesNotReplaceAResignation(_ result: SessionObservation?) {
+    var readings = ready()
+    let ticket = readings.startSessionRead(at: ms(10))
+    readings.note(.sessionResigned, at: ms(20))
+    readings.expect(.screenLocked, at: ms(20))
+    readings.finish(ticket, result, current: false)
+    readings.expect(.screenLocked, at: ms(21))
+    readings.expect(.screenLocked, at: ms(19 + maximumAge))
+    readings.expect(.unconfirmed, at: ms(20 + maximumAge))
+  }
+
+  // The review's sequence. A notice makes the lock reading due at once. A session read that was
+  // in flight finishes off the console and is not current, so the reading is still due.
+  @Test(arguments: [GateEvent.appActivated, .unlocked, .sessionActivated])
+  func aSessionReadThatIsNotCurrentDoesNotPutOffTheNextRead(_ event: GateEvent) {
+    var readings = ready()
+    let ticket = readings.startSessionRead(at: ms(10))
+    readings.note(event, at: ms(20))
+    readings.expectSessionDue(true, at: ms(20))
+    readings.finish(ticket, offConsole, current: false)
+    readings.expectSessionDue(true, at: ms(21))
+    readings.expect(.unconfirmed, at: ms(22))
+  }
+
   // A session read that started before a lock notice shows the lock when it finishes. It may have
   // sampled the dictionary before the notice, so it does not confirm it, and a later unlocked
   // reading does not end the notice.
