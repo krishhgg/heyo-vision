@@ -31,7 +31,7 @@ jobs:
       - name: Unit tests
         run: xcodebuild $XCODEBUILD_FLAGS test-without-building
       - name: Lint
-        run: swift format lint --strict --recursive --parallel Core ModelClient App CoreTests ModelClientTests
+        run: swift format lint --strict --recursive --parallel Core ModelClient App CoreTests AppTests ModelClientTests
       - name: Privacy checks
         run: scripts/check-privacy.sh --products build/Build/Products/Debug
       - name: Privacy check self-test

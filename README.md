@@ -14,7 +14,7 @@ macOS 26, Xcode 26.4.1 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`b
 xcodegen generate
 xcodebuild -project Heyo.xcodeproj -scheme Heyo -configuration Debug \
   -destination platform=macOS -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
-swift format lint --strict --recursive Core ModelClient App CoreTests ModelClientTests
+swift format lint --strict --recursive --parallel Core ModelClient App CoreTests AppTests ModelClientTests
 scripts/check-privacy.sh --products build/Build/Products/Debug
 scripts/check-privacy.sh --self-test
 ```
@@ -36,6 +36,7 @@ Without extra setup the app is ad-hoc signed. That is enough to build and run, b
 - `App`: the menu-bar app.
 - `Fixtures`: synthetic test data, the only place outside the asset catalog where images, video or recorded input may be committed.
 - `docs`: the plan, decisions, status and privacy rules.
+- `AppTests`: tests for the disk store in `App/Store`. The bundle compiles the store's sources itself, so the tests never launch the app.
 
 ## License
 
