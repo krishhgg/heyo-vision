@@ -45,6 +45,21 @@ private func live(_ change: (inout LiveConditions) -> Void = { _ in }) -> LiveCo
 private func frontmost(_ app: String) -> LiveConditions { live { $0.frontmostApp = .known(app) } }
 
 extension GateReadings {
+  /// Reads the session dictionary in a read that starts at `time` and finishes at once.
+  fileprivate mutating func recordSession(_ observation: SessionObservation?, at time: GateTime) {
+    let ticket = startSessionRead(at: time)
+    finishSessionRead(ticket, observation)
+  }
+
+  /// Finishes the session read `ticket` started and checks whether it was current.
+  fileprivate mutating func finish(
+    _ ticket: SessionTicket, _ observation: SessionObservation?, current: Bool,
+    sourceLocation: SourceLocation = #_sourceLocation
+  ) {
+    let wasCurrent = finishSessionRead(ticket, observation)
+    #expect(wasCurrent == current, sourceLocation: sourceLocation)
+  }
+
   /// Reads the focused element under `app` at `time` and checks that the result was kept.
   fileprivate mutating func read(
     _ element: FocusedElement? = textArea, under app: String = editor, at time: GateTime,
@@ -1052,31 +1067,102 @@ struct GateReadingsTests {
     readings.expect(nil, at: ms(441))
   }
 
-  // A session read whose time is the first the gate is given after a resignation with no time may
-  // have started before the notice, so it does not end it. The next read does. A notice that the
-  // session became active ends it only when its time is not before the newest one.
-  @Test func theFirstTimeAfterAResignationWithNoTimeDoesNotEndIt() {
-    var readings = ready(at: ms(20))
+  // The review's sequence. A session read starts, the session resigns with a failed clock sample,
+  // a delayed notice arrives with an older time, and the read finishes and shows the console. The
+  // read started before the resignation, so it does not end it. A read that starts after it does.
+  @Test func aSessionReadThatStartedBeforeAResignationWithNoTimeDoesNotEndIt() {
+    var readings = ready()
+    readings.expectSessionDue(true, at: ms(100))
+    let ticket = readings.startSessionRead(at: ms(110))
+    readings.expect(.unconfirmed, clockFailedAt: 120_000_000)
     readings.note(.sessionResigned, at: nil)
-    readings.readAll(at: ms(25))
-    readings.expect(.screenLocked, at: ms(26))
-    readings.readAll(at: ms(125))
-    readings.expect(nil, at: ms(126))
-    // A caller that asks whether a reading is due gives the gate the time before it reads.
-    var asked = ready(at: ms(20))
-    asked.note(.sessionResigned, at: nil)
-    asked.expectSessionDue(true, at: ms(25))
-    asked.readAll(at: ms(25))
-    asked.expect(nil, at: ms(26))
-    var active = ready(at: ms(20))
-    active.note(.sessionResigned, at: nil)
-    active.note(.sessionActivated, at: ms(10))
-    active.recordSession(unlocked, at: ms(15))
-    active.expect(.screenLocked, at: ms(16))
-    active.note(.sessionActivated, at: ms(30))
-    active.expect(.unconfirmed, at: ms(31))
-    active.readAll(at: ms(32))
-    active.expect(nil, at: ms(33))
+    readings.note(.focusChanged, at: ms(105))
+    readings.finish(ticket, unlocked, current: false)
+    readings.poll(at: ms(130))
+    readings.read(at: ms(130))
+    readings.expect(.screenLocked, at: ms(131))
+    readings.readAll(at: ms(140))
+    readings.expect(nil, at: ms(141))
+  }
+
+  // A notice that the session became active ends a resignation with no time when it has no time
+  // itself, because it arrived after it, or when its time is not before the newest one.
+  @Test func aResignationWithNoTimeEndsWhenTheSessionBecomesActive() {
+    var untimed = ready(at: ms(20))
+    untimed.note(.sessionResigned, at: nil)
+    untimed.note(.sessionActivated, at: nil)
+    untimed.expect(.unconfirmed, at: ms(21))
+    untimed.readAll(at: ms(22))
+    untimed.expect(nil, at: ms(23))
+    var older = ready(at: ms(20))
+    older.note(.sessionResigned, at: nil)
+    older.note(.sessionActivated, at: ms(10))
+    older.recordSession(unlocked, at: ms(15))
+    older.expect(.screenLocked, at: ms(16))
+    older.note(.sessionActivated, at: ms(30))
+    older.expect(.unconfirmed, at: ms(31))
+    older.readAll(at: ms(32))
+    older.expect(nil, at: ms(33))
+  }
+
+  // A session read is in flight when a notice about the session arrives, or when every reading is
+  // discarded. It sampled the dictionary at an unknown moment around the notice, so it is not
+  // current: it does not show the console, and the next read does.
+  @Test(arguments: [
+    GateEvent.locked, .unlocked, .sessionResigned, .sessionActivated, .appActivated, .didWake,
+  ])
+  func aSessionReadThatANoticeCameAfterIsNotCurrent(_ event: GateEvent) {
+    var readings = ready()
+    let ticket = readings.startSessionRead(at: ms(10))
+    readings.note(event, at: ms(20))
+    readings.finish(ticket, unlocked, current: false)
+    readings.poll(at: ms(21))
+    readings.read(at: ms(21))
+    let holds = event == .locked || event == .sessionResigned
+    readings.expect(holds ? .screenLocked : .unconfirmed, at: ms(22))
+    if event == .locked { readings.note(.unlocked, at: ms(23)) }
+    readings.readAll(at: ms(24))
+    readings.expect(nil, at: ms(25))
+  }
+
+  // A session read that started before a lock notice shows the lock when it finishes. It may have
+  // sampled the dictionary before the notice, so it does not confirm it, and a later unlocked
+  // reading does not end the notice.
+  @Test func aSessionReadThatStartedBeforeALockNoticeDoesNotConfirmIt() {
+    var readings = ready()
+    let ticket = readings.startSessionRead(at: ms(10))
+    readings.note(.locked, at: ms(20))
+    readings.finish(ticket, locked, current: false)
+    readings.readAll(at: ms(30))
+    readings.expect(.screenLocked, at: ms(31))
+    readings.note(.unlocked, at: ms(40))
+    readings.readAll(at: ms(41))
+    readings.expect(nil, at: ms(42))
+  }
+
+  // The review's sequence. A session read whose time is earlier on the continuous clock and later
+  // on the host clock shows a lock. A reading that is earlier than it on the host clock does not
+  // end the lock, and one that is past it on both clocks does.
+  @Test func aLockShownAtAnOlderTimeHoldsUntilBothClocksPassIt() {
+    var readings = ready(at: ms(100, slept: 50))
+    readings.recordSession(locked, at: ms(90))
+    readings.recordSession(unlocked, at: ms(110, slept: 50))
+    readings.expect(.screenLocked, at: ms(111, slept: 50))
+    readings.readAll(at: ms(140, slept: 50))
+    readings.expect(nil, at: ms(141, slept: 50))
+  }
+
+  // Two session reads overlap, which the caller must not let happen. The one that started first
+  // finishes last and does not replace what the later one showed.
+  @Test func anOlderSessionReadDoesNotEndALockANewerOneShowed() {
+    var readings = ready()
+    let older = readings.startSessionRead(at: ms(10))
+    let newer = readings.startSessionRead(at: ms(20))
+    readings.finish(newer, locked, current: true)
+    readings.finish(older, unlocked, current: false)
+    readings.poll(at: ms(21))
+    readings.read(at: ms(21))
+    readings.expect(.screenLocked, at: ms(22))
   }
 
   // A time that went back discards a reading or a notice that showed the session off the console.

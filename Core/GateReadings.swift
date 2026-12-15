@@ -114,6 +114,17 @@ public struct PermissionTicket: Sendable {
   let counts: Bool
 }
 
+/// Marks one read of the session dictionary, so that its result can be checked against what
+/// happened while it ran. It counts only in the `GateReadings` value that made it. Reads must not
+/// overlap.
+public struct SessionTicket: Sendable {
+  let serial: Int
+  let epoch: Int
+  let started: GateTime
+  /// False when the read started at a time that was not usable or was before the newest one.
+  let counts: Bool
+}
+
 /// The capture gate's readings of the conditions that are too slow to read at every decision,
 /// and the rules for when each still counts, which `docs/decisions.md` states. Every entry that
 /// takes a `GateTime` compares it with the previous one and the newest one first.
@@ -136,15 +147,19 @@ public struct GateReadings: Sendable {
 
   /// Whether a dictionary reading taken after the lock notice showed the lock.
   private enum LockNotice { case unconfirmed, confirmed }
-  private enum UntimedResignation { case undated, dated }
 
   private var focus: (ticket: FocusTicket, reading: Reading<FocusedElement?>)?
   /// Whether this user's session is off the console, from the dictionary or a notice.
   private var offConsole: Timed<Bool>?
   /// A notice that the session resigned whose clock sample failed, so it cannot expire by age. It
-  /// is `undated` until the gate is given a time that can end a notice, and only a session
-  /// reading after that, or a notice that the session became active, ends it.
-  private var untimedResignation: UntimedResignation?
+  /// holds until a session read that started after it, or a notice that the session became active.
+  private var resignedWithNoTime = false
+  /// Goes up at a notice of a lock, an unlock, an app activation, or the session resigning or
+  /// becoming active, and whenever every reading is discarded. It outdates every session ticket
+  /// from before.
+  private var sessionEpoch = 0
+  /// The serial of the last session read that was current when it finished.
+  private var sessionSerial = 0
   private var permissions: Timed<[CaptureStream: StreamAvailability]>?
   /// The serial of the poll that `permissions` came from.
   private var permissionSerial = 0
@@ -163,10 +178,9 @@ public struct GateReadings: Sendable {
   private var latest: GateTime?
   /// The boots the gate was in before this one. A time from one of them does not count.
   private var leftBoots: Set<UUID> = []
-  /// The newest time this boot has shown on each clock. A time before either cannot confirm or
-  /// end a notice.
+  /// The newest time this boot has shown on each clock. A time before either does not count.
   private var newest: (time: Int64, host: Int64)?
-  /// The time slept at the newest time that could end a notice.
+  /// The time slept at the last time that counted.
   private var usableSlept: Int64?
   /// The continuous clock read of the first failed sample, for when no sample has succeeded.
   private var firstFailure: UInt64?
@@ -229,37 +243,43 @@ public struct GateReadings: Sendable {
     return true
   }
 
-  /// Keeps what the session dictionary said, from a read that started at `time`. Nil means that
-  /// the dictionary could not be copied. A read that started before the previous time may have
-  /// sampled the dictionary before a notice. It can show a lock, it discards every reading, and
-  /// neither it nor its time is kept. A read whose time is not usable, or is before the newest
-  /// time the gate has seen, can show a lock or a session off the console. It neither confirms a
-  /// lock notice nor ends a lock, and it does not show the session on the console or end a
-  /// resignation. Reads must not overlap.
-  public mutating func recordSession(_ observation: SessionObservation?, at time: GateTime) {
+  /// Starts a read of the session dictionary. Pass the ticket back with the result.
+  public mutating func startSessionRead(at time: GateTime) -> SessionTicket {
+    let counts = observe(time)
+    serial += 1
+    return SessionTicket(serial: serial, epoch: sessionEpoch, started: time, counts: counts)
+  }
+
+  /// Takes what the session dictionary said in the read that `ticket` started. Nil means that the
+  /// dictionary could not be copied. The read is current unless a notice that outdates session
+  /// tickets came or every reading was discarded after it started, a read that started later has
+  /// already been current, or it started at a time that was not usable or was before the newest
+  /// one. A read
+  /// that is not current may have sampled the dictionary before a notice. It can show a lock or a
+  /// session off the console. It neither confirms a lock notice nor ends a lock, and it does not
+  /// show the session on the console or end a resignation. Returns whether the read was current.
+  @discardableResult
+  public mutating func finishSessionRead(
+    _ ticket: SessionTicket, _ observation: SessionObservation?
+  ) -> Bool {
     let state = observation?.state ?? .unreadable
-    if let latest, latest.boot == time.boot, time.nanoseconds < latest.nanoseconds {
-      discardReadings()
-      if state == .locked { (dictionaryLocked, lastSession) = (true, .locked) }
-      return
-    }
-    let dated = untimedResignation == .dated
-    let settles = observe(time)
+    let current = ticket.counts && ticket.epoch == sessionEpoch && ticket.serial > sessionSerial
     if state != lastSession { discardFocus() }
-    if settles || state != .unlocked { lastSession = state }
+    if current || state != .unlocked { lastSession = state }
     switch state {
     case .locked:
       dictionaryLocked = true
-      if settles, lockNotice == .unconfirmed { lockNotice = .confirmed }
-    case .unlocked where settles:
+      if current, lockNotice == .unconfirmed { lockNotice = .confirmed }
+    case .unlocked where current:
       dictionaryLocked = false
       if lockNotice == .confirmed { lockNotice = nil }
     case .unlocked, .offConsole, .unreadable: break
     }
-    if settles, dated { untimedResignation = nil }
-    if settles || state.offConsole != .known(false) {
-      offConsole = Timed(reading: state.offConsole, started: time)
+    if current { (resignedWithNoTime, sessionSerial) = (false, ticket.serial) }
+    if current || state.offConsole != .known(false) {
+      offConsole = Timed(reading: state.offConsole, started: ticket.started)
     }
+    return current
   }
 
   /// Whether the lock state should be read again, because there is no reading or the one there is
@@ -273,7 +293,8 @@ public struct GateReadings: Sendable {
   /// Applies a transition the app heard of from a notification. `time` is nil when the clock
   /// sample taken for the notice failed. A wake, an unlock or a session that became active whose
   /// time is not usable, or is before the newest time the gate has seen, does not end the sleep
-  /// notice, the lock or a resignation with no time.
+  /// notice, the lock or a resignation with no time. One with no time does, because it arrived
+  /// after the notice it ends.
   public mutating func note(_ event: GateEvent, at time: GateTime?) {
     let settles = time.map { observe($0) } ?? true
     discardFocus()
@@ -285,18 +306,21 @@ public struct GateReadings: Sendable {
     case .didWake:
       if settles { asleep = false }
       discardReadings()
-    case .locked: lockNotice = .unconfirmed
+    case .locked:
+      lockNotice = .unconfirmed
+      sessionEpoch += 1
     case .unlocked:
       if settles { lockNotice = nil }
-      offConsole = nil
+      discardSession()
     case .sessionResigned:
+      discardSession()
       offConsole = time.map { Timed(reading: .known(true), started: $0) }
       lastSession = .offConsole
-      if time == nil { untimedResignation = .undated }
+      if time == nil { resignedWithNoTime = true }
     case .sessionActivated:
-      if settles { untimedResignation = nil }
-      offConsole = nil
-    case .appActivated: offConsole = nil
+      if settles { resignedWithNoTime = false }
+      discardSession()
+    case .appActivated: discardSession()
     }
   }
 
@@ -336,7 +360,7 @@ public struct GateReadings: Sendable {
     }
     streams[.focusedElement] = live.accessibilityTrusted ? .available : .permissionMissing
     var lock = current(offConsole, Self.maximumAge, at: time)
-    if lockNotice != nil || dictionaryLocked || untimedResignation != nil { lock = .known(true) }
+    if lockNotice != nil || dictionaryLocked || resignedWithNoTime { lock = .known(true) }
     if clockFault, lock == .unconfirmed { lock = .unreadable }
     let conditions = CaptureConditions(
       frontmostApp: app, exclusions: live.exclusions, secureInput: .known(live.secureInput),
@@ -407,9 +431,11 @@ public struct GateReadings: Sendable {
     }
     defer { latest = time }
     if let latest, latest.boot != time.boot {
-      let kept = (epoch + 1, permissionEpoch + 1, serial, leftBoots.union([latest.boot]))
+      let kept = (epoch + 1, permissionEpoch + 1, sessionEpoch + 1, serial)
+      let left = leftBoots.union([latest.boot])
       self = GateReadings()
-      (epoch, permissionEpoch, serial, leftBoots) = kept
+      (epoch, permissionEpoch, sessionEpoch, serial) = kept
+      leftBoots = left
     }
     let host = time.nanoseconds - time.sleptNanoseconds
     var counts = newest.map { time.nanoseconds >= $0.time && host >= $0.host } ?? true
@@ -427,7 +453,6 @@ public struct GateReadings: Sendable {
       return false
     }
     usableSlept = time.sleptNanoseconds
-    if untimedResignation == .undated { untimedResignation = .dated }
     if asleep {
       let baseline = sleptAtNotice ?? time.sleptNanoseconds
       sleptAtNotice = baseline
@@ -441,9 +466,14 @@ public struct GateReadings: Sendable {
 
   private mutating func discardReadings() {
     discardFocus()
-    offConsole = nil
+    discardSession()
     permissions = nil
     permissionEpoch += 1
+  }
+
+  private mutating func discardSession() {
+    offConsole = nil
+    sessionEpoch += 1
   }
 
   private mutating func discardFocus() {
