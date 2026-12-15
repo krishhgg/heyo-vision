@@ -26,19 +26,25 @@ enum FocusedElementReader {
 
   /// Each call waits at most this long, in seconds, for an app that does not answer.
   private static let timeout: Float = 0.25
-  /// Whether the timeout is set. Setting it on the system-wide element sets it for every
-  /// Accessibility call this process makes, so it is set once, and again only after a failure.
   private static let timeoutIsSet = Mutex(false)
+
+  /// Sets the timeout and says whether it is set. Setting it on the system-wide element sets it
+  /// for every Accessibility call this process makes, so it is set once, and again only after a
+  /// failure. Every read and every focus observer registration calls this first.
+  static func setTimeout() -> Bool {
+    timeoutIsSet.withLock { isSet in
+      if !isSet {
+        isSet = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), timeout) == .success
+      }
+      return isSet
+    }
+  }
 
   /// Runs off the main actor, so an app that does not answer cannot stall input sources.
   @concurrent static func read() async -> Reading<FocusedElement?> {
     guard AXIsProcessTrusted() else { return .permissionMissing }
+    guard setTimeout() else { return .unreadable }
     let system = AXUIElementCreateSystemWide()
-    let timeoutIsSet = timeoutIsSet.withLock { isSet in
-      if !isSet { isSet = AXUIElementSetMessagingTimeout(system, timeout) == .success }
-      return isSet
-    }
-    guard timeoutIsSet else { return .unreadable }
     var focused: CFTypeRef?
     switch AXUIElementCopyAttributeValue(system, Attribute.focusedElement.name, &focused) {
     case .success: break

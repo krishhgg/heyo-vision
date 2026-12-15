@@ -72,6 +72,7 @@ final class FocusChangeObserver {
   }
 
   @concurrent private static func register(_ pid: pid_t) async -> AXObserver? {
+    guard FocusedElementReader.setTimeout() else { return nil }
     var observer: AXObserver?
     guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return nil }
     let app = AXUIElementCreateApplication(pid)
