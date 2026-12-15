@@ -14,6 +14,7 @@ public struct CaptureGap: RecordPayload, Codable {
     case cameraInUse  // Another app took the camera.
     case permissionMissing  // The stream's permission was missing.
     case captureFault  // The stream stopped with an error.
+    case unconfirmed  // The gate had no current reading of a condition, as after an app switch.
   }
 
   public var stream: CaptureStream
