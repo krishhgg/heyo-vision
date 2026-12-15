@@ -50,24 +50,25 @@ final class LiveCaptureGate {
     // Observers come first, so a change during the first reads is not missed.
     observeNotifications()
     refresh()
+    // Each tick reads the lock state, so lock reads start no more than one interval apart. A
+    // tight tolerance keeps the system from moving a tick later to group it with other timers.
     loops.append(
       Task { [weak self] in
         var deadline = ContinuousClock.now
         while let gate = self {
-          gate.refresh()
+          gate.refresh(readingSession: true)
           gate.readFocus()
           deadline = max(deadline + GateReadings.readInterval, .now)
-          do { try await Task.sleep(until: deadline) } catch { return }
+          do { try await Task.sleep(until: deadline, tolerance: .milliseconds(1)) } catch { return }
         }
       })
+    // Polls start one interval apart, counted from start to start.
     loops.append(
       Task { [weak self] in
-        while let ticket = self?.startPermissionPoll() {
-          let permissions = await PermissionReader.read()
-          guard let gate = self else { return }
-          gate.readings.finishPermissionRead(ticket, permissions)
-          gate.refresh()
-          do { try await Task.sleep(for: GateReadings.permissionInterval) } catch { return }
+        var deadline = ContinuousClock.now
+        while await self?.pollPermissions() != nil {
+          deadline = max(deadline + GateReadings.permissionInterval, .now)
+          do { try await Task.sleep(until: deadline) } catch { return }
         }
       })
   }
@@ -82,14 +83,15 @@ final class LiveCaptureGate {
     refresh().allows(stream)
   }
 
-  /// Reads the lock state when it is due and the cheap conditions, then decides. The decision is
-  /// timed after every read, so a slow read cannot make the readings look younger than they are.
+  /// Reads the lock state when it is due, or whenever `readingSession` is set, and the cheap
+  /// conditions, then decides. The decision is timed after every read, so a slow read cannot make
+  /// the readings look younger than they are.
   @discardableResult
-  private func refresh() -> CaptureDecision {
+  private func refresh(readingSession: Bool = false) -> CaptureDecision {
     let front = NSWorkspace.shared.frontmostApplication
     focusObserver.follow(front?.processIdentifier)
     let sessionStart = now()
-    if readings.sessionIsDue(at: sessionStart) {
+    if readingSession || readings.sessionIsDue(at: sessionStart) {
       readings.recordSession(Self.readSession(), at: sessionStart)
     }
     let live = LiveConditions(
@@ -124,8 +126,11 @@ final class LiveCaptureGate {
     }
   }
 
-  private func startPermissionPoll() -> PermissionTicket {
-    readings.startPermissionRead(at: now())
+  /// Polls the permissions off the main actor.
+  private func pollPermissions() async {
+    let ticket = readings.startPermissionRead(at: now())
+    readings.finishPermissionRead(ticket, await PermissionReader.read())
+    refresh()
   }
 
   /// The gate's clock, which keeps counting while the Mac sleeps, with the time slept measured
