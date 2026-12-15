@@ -6,3 +6,5 @@ Local.xcconfig
 build/
 DerivedData/
 *.xcodeproj
+# XcodeGen writes this from project.yml.
+/App/Info.plist

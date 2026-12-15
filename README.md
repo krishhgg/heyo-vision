@@ -2,7 +2,7 @@
 
 A Mac menu-bar app that reads the user's cursor, gaze and screen so an assistant knows what the user is doing without being told. [docs/plan.md](docs/plan.md) describes the plan, and [docs/privacy.md](docs/privacy.md) lists what the app captures, stores and sends.
 
-This is an early developer build. Today it shows a menu-bar item with a Quit entry and does nothing else. The product name is not final. `Config/Product.xcconfig` sets the display name and bundle identifier.
+This is an early developer build. Today it shows a menu-bar item with a permission screen and a Quit entry. The permission screen shows the state of Camera, Screen Recording, Accessibility and Input Monitoring, asks macOS for each, and tests that each granted one works. Apart from those tests, the app captures nothing. The product name is not final. `Config/Product.xcconfig` sets the display name and bundle identifier.
 
 ## Requirements
 
@@ -23,11 +23,20 @@ CI runs the same commands, with the build and the tests in separate steps. `xcod
 
 ## Signing
 
-Without extra setup the app is ad-hoc signed. That is enough to build and run, but macOS drops permission grants on every rebuild. To keep them, sign with a fixed identity:
+Without extra setup the app is ad-hoc signed. That is enough to build and run, but macOS drops permission grants whenever a rebuild changes the code. To keep them, sign with a fixed identity:
 
 1. Copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig`. Git ignores the copy.
 2. Set `CODE_SIGN_IDENTITY` to an identity from `security find-identity -v -p codesigning`, and `DEVELOPMENT_TEAM` to its team ID.
-3. Run `xcodegen generate` and build from Xcode, or run `xcodebuild` without `CODE_SIGNING_ALLOWED=NO`.
+3. Run `xcodegen generate` and build from Xcode, or build from the command line without `CODE_SIGNING_ALLOWED=NO`:
+
+   ```sh
+   xcodebuild -project Heyo.xcodeproj -scheme Heyo -configuration Debug \
+     -destination platform=macOS -derivedDataPath build build
+   ```
+
+4. Check the signature with `codesign -dv --verbose=2 "build/Build/Products/Debug/Heyo Vision.app"`. The `Authority` lines name your identity. An ad-hoc build shows `Signature=adhoc` instead.
+
+macOS records the app's designated requirement with each grant, and a grant survives a rebuild when the new build satisfies that requirement. Apple's [TN3127: Inside Code Signing: Requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explains this. An ad-hoc signature's requirement is tied to that build. A fixed signing identity and an unchanged bundle identifier are the simple way to keep the requirement satisfied, because the requirement Xcode writes checks who signed the build and its code signing identifier, which here is the bundle identifier.
 
 ## Layout
 

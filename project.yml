@@ -34,6 +34,18 @@ targets:
     dependencies:
       - target: Core
       - target: ModelClient
+    # Xcode generates only the keys it knows from build settings, and this is not one of them, so
+    # XcodeGen writes it to App/Info.plist, which Xcode merges with the generated keys.
+    info:
+      path: App/Info.plist
+      properties:
+        # XcodeGen would otherwise write fixed version numbers here.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Apple's ScreenCaptureKit documentation asks apps that capture the screen for this key.
+        NSScreenCaptureUsageDescription: >-
+          The app reads the screen of the apps you have not excluded, so a question can include
+          what you are working on.
     settings:
       base:
         PRODUCT_NAME: $(APP_DISPLAY_NAME)
@@ -42,6 +54,10 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: $(APP_DISPLAY_NAME)
         INFOPLIST_KEY_LSUIElement: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        # macOS shows this when it asks for the camera, and stops an app that asks without it.
+        INFOPLIST_KEY_NSCameraUsageDescription: >-
+          The app estimates where you look from camera frames. Frames stay in memory and are
+          never saved or sent.
   CoreTests:
     type: bundle.unit-test
     platform: macOS
@@ -52,11 +68,12 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).coretests
         GENERATE_INFOPLIST_FILE: YES
-  # Compiles the store's sources directly, with no host app, so the tests never launch the app.
+  # Compiles the store's sources and the capability test directly, with no host app, so the tests
+  # never launch the app.
   AppTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [App/Store, AppTests]
+    sources: [App/Store, App/Capability.swift, App/PermissionModel.swift, AppTests]
     dependencies:
       - target: Core
     settings:
