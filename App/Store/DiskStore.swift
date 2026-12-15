@@ -99,8 +99,9 @@ public actor DiskStore {
   }
 
   /// Copies the logs, the counts and the captured items into `destination`, a folder that must
-  /// not exist yet, in the store's own layout. The store is only read. If the copy fails, the
-  /// partial copy is removed.
+  /// not exist yet, in the store's own layout. A destination whose path, with symlinks resolved,
+  /// starts with the root's path is refused. If the copy fails, it tries to remove the partial
+  /// copy.
   public func export(to destination: URL) throws {
     let store = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
     guard !destination.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(store) else {
@@ -120,9 +121,9 @@ public actor DiskStore {
   }
 
   /// Deletes the logs, the counts and the captured items, and leaves empty folders so the store
-  /// works again. Each folder is first renamed into the staging folder, so a delete-all that a
-  /// crash interrupts finishes the next time the store opens. The root and its backup exclusion
-  /// stay.
+  /// works again. Each folder is first renamed into the staging folder, which every open empties,
+  /// so a folder renamed before a crash is removed on the next open. A folder not yet renamed
+  /// survives the crash. The root and its backup exclusion stay.
   public func deleteAll() throws {
     for folder in [logs, captured] {
       try files.moveItem(at: folder, to: staging.appending(path: UUID().uuidString))
