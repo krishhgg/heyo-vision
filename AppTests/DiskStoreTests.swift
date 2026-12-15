@@ -947,6 +947,10 @@ struct DiskStoreTests {
         await #expect(throws: StoreError.deletionPending) {
           try await store.append(gap(2, at: try noon()))
         }
+        // A record the store would refuse anyway keeps its own error.
+        await #expect(throws: StoreError.recordTooLong("note")) {
+          try await store.append(try note("long", length: DiskStore.lineLimit + 1, at: try noon()))
+        }
         try await store.deleteAll()
         try await store.append(gap(3, at: try noon()))
       }
@@ -1064,7 +1068,8 @@ struct DiskStoreTests {
 
   @Test(arguments: [
     "socket", "fifo", "symlink", "hard link", "two lines", "too long", "too long and closed",
-    "folder", "empty folder", "immutable empty folder",
+    "too long and immutable", "too long and append-only", "folder", "empty folder",
+    "immutable empty folder",
   ])
   func deletesNothingForAnEntryAtTheMarkersNameThatIsNotAMarker(entry: String) async throws {
     try await withTemporaryFolder { outside in
@@ -1080,10 +1085,15 @@ struct DiskStoreTests {
         let marker = root.appending(path: "deleting")
         switch entry {
         case "two lines": try Data((generation + "\n" + generation + "\n").utf8).write(to: marker)
-        case "too long", "too long and closed":
+        case "too long", "too long and closed", "too long and immutable",
+          "too long and append-only":
           let padding = String(repeating: " ", count: DiskStore.metadataLimit)
           try Data((generation + padding).utf8).write(to: marker)
           if entry == "too long and closed" { try setMode(0, of: marker) }
+          let flag = entry.hasSuffix("immutable") ? UF_IMMUTABLE : UF_APPEND
+          if entry.hasSuffix("immutable") || entry.hasSuffix("append-only") {
+            guard chflags(marker.path, UInt32(flag)) == 0 else { throw POSIXError(.EIO) }
+          }
         case "immutable empty folder":
           try place("empty folder", at: marker, target: target)
           guard chflags(marker.path, UInt32(UF_IMMUTABLE)) == 0 else { throw POSIXError(.EIO) }
@@ -1102,6 +1112,19 @@ struct DiskStoreTests {
         try await reopening(root) { store in try await store.deleteAll() }
         #expect(try names(in: root).count == 1)
       }
+    }
+  }
+
+  /// With no generation, nothing at the marker's name can be a marker.
+  @Test func removesAFileItCannotOpenAtTheMarkersNameWhenThereIsNoGeneration() async throws {
+    try await withRoot { root in
+      try fileManager.createDirectory(at: root, withIntermediateDirectories: false)
+      let marker = root.appending(path: "deleting")
+      try Data(String(repeating: "1", count: 40).utf8).write(to: marker)
+      try setMode(0, of: marker)
+      try await reopening(root) { store in try await store.append(gap(1, at: try noon())) }
+      #expect(try names(in: root) == [try current(in: root)])
+      #expect(sequence(of: try current(in: root)) == 1)
     }
   }
 

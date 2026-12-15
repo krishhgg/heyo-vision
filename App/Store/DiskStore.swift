@@ -94,8 +94,9 @@ public actor DiskStore {
   /// there is none. The current generation is the folder whose name has the greatest sequence
   /// number, and of two with the same number, the one whose whole name sorts last. A marker that
   /// names it finishes the deletion. Anything else at the marker's name loses that name, except a
-  /// folder that cannot be removed, which stays and is reported. Every other entry under the root
-  /// is left as it is and never read or written.
+  /// folder that cannot be removed, which stays and is reported. If another entry there cannot be
+  /// removed, the open fails. Every other entry under the root is left as it is and never read or
+  /// written.
   static func openGeneration(in top: Folder) throws -> (String, Bool) {
     var current: String?
     var marked = false
@@ -113,7 +114,11 @@ public actor DiskStore {
       if var named = current, try readMarker(top) == named {
         try finishDeletion(of: &named, in: top)
         current = named
-      } else if try top.status(of: marker)?.isFolder == false {
+      } else if let entry = try top.status(of: marker), !entry.isFolder {
+        // The user's flags on a regular file would stop the removal, and opening it clears them.
+        if entry.isPlain, entry.st_flags & Folder.lockFlags != 0 {
+          _ = try top.file(marker, writing: false)
+        }
         try top.unlink(marker)
       } else {
         folderAtMarker = unlinkat(top.descriptor, marker, AT_REMOVEDIR) != 0
@@ -126,7 +131,7 @@ public actor DiskStore {
   }
 
   /// The generation the marker names, or nil when the marker is not a regular file with one link
-  /// holding a single line within `metadataLimit`. The size is checked before the file is opened.
+  /// holding a single line within `metadataLimit`. The size is checked before the file is read.
   static func readMarker(_ top: Folder) throws -> String? {
     guard let entry = try top.status(of: marker), entry.isPlain,
       entry.st_size <= off_t(metadataLimit)
