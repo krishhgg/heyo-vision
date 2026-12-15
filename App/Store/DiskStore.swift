@@ -238,6 +238,10 @@ public enum StoreError: Error, Equatable {
   /// A failed export could not confirm or remove the folder it built. The path is where it built
   /// it, and anything there may hold a copy of the store's data.
   case exportNotRemoved(String)
+  /// A failed `put` could not remove its draft. The path is the draft under the root, which every
+  /// open and every sweep tries to remove again, and the cause describes the error that stopped
+  /// the `put`.
+  case draftNotRemoved(String, cause: String)
   /// A delete-all has begun and not finished. Every call but `deleteAll` throws this until a
   /// `deleteAll` call or the next open finishes it.
   case deleteAllUnfinished

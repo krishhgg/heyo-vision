@@ -33,8 +33,10 @@ extension DiskStore {
   /// Stores bytes, such as an image or a model answer, under an identifier that is not in use.
   /// The store does not read the bytes. The item's folder holds the bytes in a file named by the
   /// identifier and the creation time in `created.json`. Both are written in a draft folder in
-  /// staging, and the draft is renamed into place, so an item is either whole or absent. A draft
-  /// that fails is removed at once, and staging is emptied again on every open and every sweep.
+  /// staging, and the draft is renamed into place, so an item is either whole or absent. If what
+  /// then has the item's name is not the draft, `put` throws `unsupportedEntry`. A draft that
+  /// fails is removed at once, and if that fails too, `put` throws `draftNotRemoved`. Staging is
+  /// emptied again on every open and every sweep.
   public func put(_ content: Data, id: String, created: RecordTime) throws {
     try refuseWhileDeleting()
     let id = try checkedItemID(id)
@@ -49,9 +51,14 @@ extension DiskStore {
       encoder.outputFormatting = [.sortedKeys]
       try folder.create("created.json", contents: try encoder.encode(created))
       try staging.move(draft, to: captured, as: id, replacing: false)
-    } catch {
-      try? staging.remove(draft)
-      throw error
+      guard try captured.status(of: id).map(Folder.identity) == folder.identity() else {
+        throw StoreError.unsupportedEntry("captured/" + id)
+      }
+    } catch let failure {
+      do { try staging.remove(draft) } catch {
+        throw StoreError.draftNotRemoved("staging/" + draft, cause: "\(failure)")
+      }
+      throw failure
     }
   }
 
@@ -62,15 +69,23 @@ extension DiskStore {
     return try layout("captured").folder(id).read(id)
   }
 
-  /// Every item, oldest first. An entry whose creation time is missing or does not parse counts
-  /// as damaged, and one whose creation time could not be read this time as unavailable.
+  /// Every item, oldest first. An entry whose creation time is missing or does not parse, or whose
+  /// bytes are missing or are not a plain file with one link, counts as damaged, and one whose
+  /// creation time could not be read this time as unavailable.
   public func items() throws -> StoreRead<[StoredItem]> {
     try refuseWhileDeleting()
     var read = StoreRead<[StoredItem]>(value: [])
     let captured = try layout("captured")
     for id in try captured.names() {
       switch creationTime(of: id, in: captured) {
-      case .known(let created): read.value.append(StoredItem(id: id, created: created))
+      case .known(let created):
+        guard let bytes = try? captured.folder(id).status(of: id),
+          bytes.st_mode & S_IFMT == S_IFREG, bytes.st_nlink == 1
+        else {
+          read.unread[.damaged, default: 0] += 1
+          continue
+        }
+        read.value.append(StoredItem(id: id, created: created))
       case .corrupt: read.unread[.damaged, default: 0] += 1
       case .unreadable: read.unread[.unavailable, default: 0] += 1
       }
@@ -82,14 +97,19 @@ extension DiskStore {
   /// Empties the staging folder, then deletes every item that has expired at `now` under
   /// `Retention`, and every item whose creation time is missing or does not parse, because
   /// nothing shows it is younger than 14 days. An item whose creation time could not be read this
-  /// time is kept. A removal that fails does not stop the sweep. Record logs and counts are never
-  /// swept.
+  /// time is kept. A removal that fails does not stop the sweep, and neither does a staging
+  /// folder that cannot be opened or listed, which is reported as `staging`. Record logs and
+  /// counts are never swept.
   public func sweepExpired(now: Date) throws -> SweepReport {
     try refuseWhileDeleting()
     var report = SweepReport()
-    let staging = try layout("staging")
-    for name in try staging.names() {
-      do { try staging.remove(name) } catch { report.failed.append("staging/" + name) }
+    do {
+      let staging = try layout("staging")
+      for name in try staging.names() {
+        do { try staging.remove(name) } catch { report.failed.append("staging/" + name) }
+      }
+    } catch {
+      report.failed.append("staging")
     }
     let captured = try layout("captured")
     for id in try captured.names().sorted() {
@@ -105,8 +125,12 @@ extension DiskStore {
         continue
       }
       do {
-        // The bytes go first, so an item that cannot be removed whole keeps its creation time.
-        if !early { try captured.folder(id).remove(id) }
+        // The creation time goes last, so an item that cannot be removed whole keeps it.
+        if !early {
+          try captured.setMode(of: id, to: 0o700)
+          let item = try captured.folder(id)
+          for name in try item.names() where name != "created.json" { try item.remove(name) }
+        }
         try captured.remove(id)
         if early { report.deletedEarly.append(id) } else { report.expired.append(id) }
       } catch {

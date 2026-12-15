@@ -1528,6 +1528,157 @@ struct DiskStoreTests {
       }
     }
   }
+
+  @Test(arguments: ["unreadable", "symlink"])
+  func sweepsItemsWhenItCannotOpenStaging(staging change: String) async throws {
+    try await withTemporaryFolder { outside in
+      try Data("keep".utf8).write(to: outside.appending(path: "keep"))
+      try await withStore { store, root in
+        let staging = root.appending(path: "staging")
+        try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+        if change == "unreadable" {
+          try setMode(0o000, of: staging)
+        } else {
+          try fileManager.removeItem(at: staging)
+          try fileManager.createSymbolicLink(at: staging, withDestinationURL: outside)
+        }
+        defer { if change == "unreadable" { try? setMode(0o700, of: staging) } }
+        let report = try await store.sweepExpired(now: try noon().addingTimeInterval(336 * 3600))
+        #expect(report == SweepReport(expired: ["crop-1.png"], failed: ["staging"]))
+      }
+      #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == ["keep"])
+    }
+  }
+
+  @Test func saysWhichDraftItCouldNotRemove() async throws {
+    try await withStore { store, root in
+      let staging = root.appending(path: "staging")
+      try setAppendOnly(true, staging)
+      defer { try? setAppendOnly(false, staging) }
+      var thrown: (any Error)?
+      do {
+        try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+      } catch {
+        thrown = error
+      }
+      let drafts = try fileManager.contentsOfDirectory(atPath: staging.path)
+      try #require(drafts.count == 1)
+      let cause = "\(POSIXError(.EPERM) as any Error)"
+      #expect(thrown as? StoreError == .draftNotRemoved("staging/" + drafts[0], cause: cause))
+      #expect(
+        try fileManager.contentsOfDirectory(atPath: staging.appending(path: drafts[0]).path) == [])
+      try setAppendOnly(false, staging)
+      #expect(try await store.sweepExpired(now: try noon()) == SweepReport())
+      #expect(try fileManager.contentsOfDirectory(atPath: staging.path) == [])
+      #expect(try await store.items().value.isEmpty)
+    }
+  }
+
+  @Test func reportsADraftItCannotRemoveAndOpensOnceItGoes() async throws {
+    try await withRoot { root in
+      let stuck = root.appending(path: "staging/stuck")
+      defer { try? setImmutable(false, stuck) }
+      try await reopening(root) { store in
+        try syntheticImage(1).write(to: stuck)
+        try setImmutable(true, stuck)
+        let report = try await store.sweepExpired(now: try noon())
+        #expect(report == SweepReport(failed: ["staging/stuck"]))
+      }
+      await #expect(throws: POSIXError(.EPERM)) { try await open(root) }
+      try setImmutable(false, stuck)
+      try await reopening(root) { _ in }
+      #expect(
+        try fileManager.contentsOfDirectory(atPath: root.appending(path: "staging").path) == [])
+    }
+  }
+
+  @Test func refusesToPublishAnythingButItsOwnDraft() async throws {
+    try await withTemporaryFolder { outside in
+      let target = outside.appending(path: "target")
+      try fileManager.createDirectory(at: target, withIntermediateDirectories: false)
+      try await withStore { store, root in
+        let staging = root.appending(path: "staging")
+        // A large item gives this test time to act while `put` writes it.
+        let put = Task {
+          try await store.put(Data(count: 128 << 20), id: "crop-1.png", created: time(try noon()))
+        }
+        let draft = try poll { entry(holding: "crop-1.png", in: staging) }
+        try fileManager.moveItem(
+          at: staging.appending(path: draft), to: outside.appending(path: "Moved"))
+        try fileManager.createSymbolicLink(
+          at: staging.appending(path: draft), withDestinationURL: target)
+        await #expect(throws: StoreError.unsupportedEntry("captured/crop-1.png")) {
+          try await put.value
+        }
+        #expect(try await store.items().unread == [.damaged: 1])
+        let report = try await store.sweepExpired(now: try noon())
+        #expect(report == SweepReport(deletedEarly: ["crop-1.png"]))
+      }
+      #expect(try fileManager.contentsOfDirectory(atPath: target.path) == [])
+    }
+  }
+
+  @Test func keepsAnItemsCreationTimeUntilEverythingElseInItIsGone() async throws {
+    try await withStore { store, root in
+      try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+      let extra = root.appending(path: "captured/crop-1.png/zzz")
+      try Data("extra".utf8).write(to: extra)
+      try setImmutable(true, extra)
+      defer { try? setImmutable(false, extra) }
+      let years = try noon().addingTimeInterval(3 * 365 * 86_400)
+      #expect(
+        try await store.sweepExpired(now: years) == SweepReport(failed: ["captured/crop-1.png"]))
+      #expect(
+        fileManager.fileExists(
+          atPath: root.appending(path: "captured/crop-1.png/created.json").path))
+      try setImmutable(false, extra)
+      #expect(try await store.sweepExpired(now: years) == SweepReport(expired: ["crop-1.png"]))
+    }
+  }
+
+  @Test(arguments: ["missing", "folder"])
+  func countsAnItemWithoutItsBytesAsDamaged(bytes change: String) async throws {
+    try await withStore { store, root in
+      try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+      try await store.put(syntheticImage(2), id: "crop-2.png", created: time(try noon()))
+      let bytes = root.appending(path: "captured/crop-1.png/crop-1.png")
+      try fileManager.removeItem(at: bytes)
+      if change == "folder" {
+        try fileManager.createDirectory(at: bytes, withIntermediateDirectories: false)
+      }
+      let read = try await store.items()
+      #expect(read.value.map(\.id) == ["crop-2.png"])
+      #expect(read.unread == [.damaged: 1])
+    }
+  }
+
+  @Test func refusesAnItemFileWithAnotherLinkAndLeavesItAlone() async throws {
+    try await withTemporaryFolder { outside in
+      let target = outside.appending(path: "notes.txt")
+      try Data("outside".utf8).write(to: target)
+      try setMode(0o644, of: target)
+      let refused = StoreError.unsupportedEntry("captured/crop-1.png/crop-1.png")
+      try await withRoot { root in
+        let bytes = root.appending(path: "captured/crop-1.png/crop-1.png")
+        try await reopening(root) { store in
+          try await store.put(syntheticImage(1), id: "crop-1.png", created: time(try noon()))
+          try fileManager.removeItem(at: bytes)
+          try fileManager.linkItem(at: target, to: bytes)
+          await #expect(throws: refused) { try await store.content(of: "crop-1.png") }
+          await #expect(throws: refused) {
+            try await store.export(to: outside.appending(path: "Export"))
+          }
+          #expect(try await store.items().unread == [.damaged: 1])
+        }
+        await #expect(throws: refused) { try await open(root) }
+        try fileManager.removeItem(at: bytes)
+        try await reopening(root) { _ in }
+      }
+      #expect(try fileManager.contentsOfDirectory(atPath: outside.path) == ["notes.txt"])
+      #expect(try readFile(target) == Data("outside".utf8))
+      #expect(try entryStatus(target).st_mode & 0o777 == 0o644)
+    }
+  }
 }
 
 /// A kind whose name cannot be a file name.
