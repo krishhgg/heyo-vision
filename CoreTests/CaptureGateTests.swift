@@ -249,6 +249,21 @@ struct ExclusionListTests {
     #expect(!custom.excludes("com.example.other"))
   }
 
+  @Test func coversEveryStrongboxEdition() {
+    #expect(list.excludes("com.markmcguill.strongbox"))
+    #expect(list.excludes("com.markmcguill.strongbox.mac"))
+    #expect(list.excludes("com.markmcguill.strongbox.pro"))
+  }
+
+  @Test(arguments: [
+    "app.bramble.desktop", "net.antelle.keeweb", "app.elpass.macos", "com.artemchep.keyguard",
+    "pw.buttercup.desktop", "com.jumpcloud.pwm.desktop.live", "org.qtpass", "app.rowel.desktop",
+    "com.dswiss.securesafe.sync",
+  ])
+  func coversTheOtherPasswordManagers(_ id: String) {
+    #expect(list.excludes(id))
+  }
+
   @Test func defaultsAreDistinctWhateverTheirCase() {
     let lowered = ExclusionList.defaults.map { $0.lowercased() }
     #expect(Set(lowered).count == lowered.count)

@@ -27,9 +27,18 @@ public struct ExclusionList: Equatable, Sendable {
     "com.SiberSystems.RoboForm",
     "com.sibersystems.RoboFormMac",
     "com.hicknhacksoftware.MacPass",
-    "com.markmcguill.strongbox.mac",
+    "com.markmcguill.strongbox",  // Strongbox, with its .mac and .pro editions
     "com.outercorner.Secrets",
     "com.safeincloud.Safe-In-Cloud.OSX",
+    "app.bramble.desktop",  // Bramble
+    "net.antelle.keeweb",  // KeeWeb
+    "app.elpass.macos",  // Elpass
+    "com.artemchep.keyguard",  // Keyguard
+    "pw.buttercup.desktop",  // Buttercup
+    "com.jumpcloud.pwm.desktop.live",  // JumpCloud Password Manager
+    "org.qtpass",  // QtPass
+    "app.rowel.desktop",  // Rowel
+    "com.dswiss.securesafe.sync",  // SecureSafe
   ]
 
   private let ids: Set<String>
