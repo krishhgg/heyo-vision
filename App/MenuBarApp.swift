@@ -39,7 +39,7 @@ extension CaptureDecision {
   /// Accessibility, because it is needed to read the focused element.
   private static func words(for reason: CaptureGap.Reason) -> String {
     switch reason {
-    case .excludedApp: "an excluded app is in front"
+    case .excludedApp: "an excluded app is in front or has focus"
     case .secureInput: "secure input is on"
     case .secureTextField: "a password field is focused"
     case .userPaused: "capture is paused"
