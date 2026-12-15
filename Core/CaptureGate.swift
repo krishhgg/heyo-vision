@@ -116,6 +116,13 @@ public struct FocusedElement: Equatable, Sendable {
   /// this for malformed parts.
   var isComplete: Bool { role != nil && owner != nil && subroleWasRead }
 
+  /// Why a part of the element is missing, or nil when it is complete. A read that said
+  /// Accessibility access is missing comes before any other failed part.
+  var failure: Reading<FocusedElement?>? {
+    if permissionMissing { return .permissionMissing }
+    return checked.isComplete ? nil : .unreadable
+  }
+
   /// A password field has the subrole `AXSecureTextField`. The role is checked too, so an app
   /// that puts the name in the wrong attribute still stops capture.
   public var isSecureTextField: Bool {
@@ -243,11 +250,7 @@ public enum CaptureGate {
     var focusUnread = conditions.focusedElement.unknownReason
     if case .known(let read?) = conditions.focusedElement {
       element = read.checked
-      if read.permissionMissing {
-        focusUnread = .permissionMissing
-      } else if element?.isComplete == false {
-        focusUnread = .captureFault
-      }
+      focusUnread = read.failure?.unknownReason
     }
     let exclusions =
       if case .known(let list) = conditions.exclusions { list } else { ExclusionList() }
