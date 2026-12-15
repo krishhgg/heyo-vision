@@ -81,10 +81,15 @@ public struct LiveConditions: Equatable, Sendable {
   public var accessibilityTrusted: Bool
   public var focusObservation: FocusObservation
   public var paused: Bool
+  /// The frontmost app's process ID at each point where the app took it during the decision. They
+  /// differ when the frontmost app changed during the reads. Two instances of an app can share a
+  /// bundle ID, so the process IDs are compared.
+  public var frontmostProcessIDs: [Int32?]
 
   public init(
     frontmostApp: Reading<String>, exclusions: Reading<ExclusionList>, secureInput: Bool,
-    accessibilityTrusted: Bool, focusObservation: FocusObservation, paused: Bool
+    accessibilityTrusted: Bool, focusObservation: FocusObservation, paused: Bool,
+    frontmostProcessIDs: [Int32?] = []
   ) {
     self.frontmostApp = frontmostApp
     self.exclusions = exclusions
@@ -92,6 +97,7 @@ public struct LiveConditions: Equatable, Sendable {
     self.accessibilityTrusted = accessibilityTrusted
     self.focusObservation = focusObservation
     self.paused = paused
+    self.frontmostProcessIDs = frontmostProcessIDs
   }
 }
 
@@ -256,9 +262,10 @@ public struct GateReadings: Equatable, Sendable {
     return !Self.isYounger(than: Self.readInterval, offConsole.started, at: time)
   }
 
-  /// Applies a transition the app heard of from a notification.
-  public mutating func note(_ event: GateEvent, at time: GateTime) {
-    observe(time)
+  /// Applies a transition the app heard of from a notification. Nil means that the app has no
+  /// usable time.
+  public mutating func note(_ event: GateEvent, at time: GateTime?) {
+    if let time { observe(time) }
     discardFocus()
     switch event {
     case .focusChanged: break
@@ -268,18 +275,22 @@ public struct GateReadings: Equatable, Sendable {
     case .unlocked:
       lockNotice = nil
       offConsole = nil
-    case .sessionResigned: offConsole = Timed(reading: .known(true), started: time)
+    case .sessionResigned: offConsole = time.map { Timed(reading: .known(true), started: $0) }
     case .appActivated, .sessionActivated: offConsole = nil
     }
   }
 
   /// Decides at `time` from the readings that still count and the conditions read just now. A
   /// change of frontmost app, of Accessibility trust, of focus observation or of the pause switch
-  /// since the last call is a transition and discards the focus reading first.
-  public mutating func decide(_ live: LiveConditions, at time: GateTime) -> CaptureDecision {
+  /// since the last call is a transition and discards the focus reading first. A frontmost app
+  /// that changed during the reads is a transition too, and makes the decision `unconfirmed`. Nil
+  /// means that the app has no usable time, so no timed reading counts.
+  public mutating func decide(_ live: LiveConditions, at time: GateTime?) -> CaptureDecision {
     let app = live.frontmostApp.checkedBundleID
-    observe(time)
+    if let time { observe(time) }
+    let heldStill = Set(live.frontmostProcessIDs).count <= 1
     let changes = [
+      !heldStill,
       Self.changed(&lastApp, to: app), Self.changed(&lastTrusted, to: live.accessibilityTrusted),
       Self.changed(&lastObservation, to: live.focusObservation),
       Self.changed(&lastPaused, to: live.paused),
@@ -291,7 +302,8 @@ public struct GateReadings: Equatable, Sendable {
     }
     streams[.focusedElement] = live.accessibilityTrusted ? .available : .permissionMissing
     let conditions = CaptureConditions(
-      frontmostApp: app, exclusions: live.exclusions, secureInput: .known(live.secureInput),
+      frontmostApp: heldStill ? app : .unconfirmed, exclusions: live.exclusions,
+      secureInput: .known(live.secureInput),
       focusedElement: focusReading(live, under: app, at: time),
       screenLocked: lockNotice != nil || dictionaryLocked
         ? .known(true) : current(offConsole, Self.maximumAge, at: time),
@@ -301,7 +313,7 @@ public struct GateReadings: Equatable, Sendable {
 
   /// While focus changes are not observed, an element that shows a stop of its own still reports
   /// it, and so does a read that failed. Anything else stops for the observation.
-  private func focusReading(_ live: LiveConditions, under app: Reading<String>, at time: GateTime)
+  private func focusReading(_ live: LiveConditions, under app: Reading<String>, at time: GateTime?)
     -> Reading<FocusedElement?>
   {
     guard live.accessibilityTrusted else { return .permissionMissing }
@@ -321,10 +333,11 @@ public struct GateReadings: Equatable, Sendable {
   }
 
   /// A known reading counts until it is `maximumAge` old. A failed read stops capture whatever its
-  /// age, so it counts until it is replaced.
-  private func current<Value>(_ timed: Timed<Value>?, _ maximumAge: Duration, at time: GateTime)
+  /// age, so it counts until it is replaced. With no usable time, no reading can be aged.
+  private func current<Value>(_ timed: Timed<Value>?, _ maximumAge: Duration, at time: GateTime?)
     -> Reading<Value>
   {
+    guard let time else { return .unreadable }
     guard let timed else { return .unconfirmed }
     guard case .known = timed.reading else { return timed.reading }
     return Self.isYounger(than: maximumAge, timed.started, at: time) ? timed.reading : .unconfirmed

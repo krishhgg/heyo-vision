@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import Core
@@ -528,5 +529,17 @@ struct ExclusionListTests {
   @Test func defaultsAreDistinctWhateverTheirCase() {
     let lowered = ExclusionList.defaults.map { $0.lowercased() }
     #expect(Set(lowered).count == lowered.count)
+  }
+
+  // `UserDefaults.stringArray(forKey:)` returns nil for each invalid value here, which the app
+  // once read as no entries at all.
+  @Test func savedExclusionsCountOnlyAsAListOfStrings() {
+    let notes = "com.example.notes"
+    #expect(ExclusionList.savedEntries(nil) == .known([]))
+    #expect(ExclusionList.savedEntries([String]()) == .known([]))
+    #expect(ExclusionList.savedEntries([notes]) == .known([notes]))
+    #expect(ExclusionList.savedEntries(NSArray(array: [notes])) == .known([notes]))
+    let invalid: [Any] = [notes, NSArray(array: [notes, 1]), 1, [notes: notes], Data(), true]
+    for value in invalid { #expect(ExclusionList.savedEntries(value) == .unreadable) }
   }
 }
