@@ -366,6 +366,24 @@ struct DiskStoreTests {
     }
   }
 
+  @Test func finishesAnInterruptedDeleteAllWhenItOpens() async throws {
+    try await withStore { store, root in
+      try await store.append(gap(1, at: try noon()))
+      try await store.put(syntheticImage(7), id: "crop-7.png", created: time(try noon()))
+      // The app was killed after delete-all renamed the logs into the staging folder.
+      let staged = root.appending(path: "staging/\(UUID().uuidString)")
+      try fileManager.moveItem(at: root.appending(path: "logs"), to: staged)
+
+      let reopened = try await DiskStore(root: root, boundary: DayBoundary(timeZone: utc))
+      #expect(
+        try fileManager.contentsOfDirectory(atPath: root.appending(path: "staging").path) == [])
+      #expect(try await reopened.records(CaptureGap.self).value.isEmpty)
+      #expect(try await reopened.items().value.map(\.id) == ["crop-7.png"])
+      try await reopened.append(gap(2, at: try noon()))
+      #expect(try await reopened.dailyCounts().value[december15]?.records == ["captureGap": 1])
+    }
+  }
+
   @Test func makesFoldersAndFilesReadableByTheUserOnly() async throws {
     try await withStore { store, root in
       try await store.append(gap(1, at: try noon()))
