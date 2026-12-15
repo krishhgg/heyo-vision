@@ -3,6 +3,8 @@
 public enum LocalFolder: String, Sendable {
   /// `.local/verify/`, for evidence.
   case verify
+  /// `.local/probe/`, for probe logs.
+  case probe
 
   /// The checkout whose folder holds `path` at some depth, or nil when the path lies elsewhere.
   /// The path must be absolute and resolved, with no symlink, `.`, `..` or empty component, as

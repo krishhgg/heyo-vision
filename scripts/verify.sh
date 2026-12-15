@@ -291,6 +291,25 @@ check_refusals() {
     echo "write: the app wrote evidence outside .local/verify/" >&2
     status=1
   fi
+  echo "1 1 start watch" >"$outside/probe.log" || { rm -rf "$outside"; return 1; }
+  check mark 2 "the probe log must lie beneath .local/probe/" "$EXEC" --mark \
+    "$WORK/link/probe.log" --name lock || status=1
+  check summarize 2 "the probe log must lie beneath .local/probe/" "$EXEC" --summarize \
+    "$WORK/link/probe.log" || status=1
+  if [ "$(cat "$outside/probe.log")" != "1 1 start watch" ]; then
+    echo "mark: the app wrote to a probe log outside .local/probe/" >&2
+    status=1
+  fi
+  # A probe folder in a stand-in checkout holds a hard link to a log outside it.
+  local linked=$WORK/repo/.local/probe/linked.log
+  { mkdir -p "${linked%/*}" && : >"$WORK/repo/.git" && echo "1 1 start watch" >"$WORK/kept.log" &&
+    ln "$WORK/kept.log" "$linked"; } || { rm -rf "$outside"; return 1; }
+  check hardlink 2 "cannot open the probe log at $linked" "$EXEC" --mark "$linked" --name lock ||
+    status=1
+  if [ "$(cat "$WORK/kept.log")" != "1 1 start watch" ]; then
+    echo "hardlink: the app wrote to a log through a hard link" >&2
+    status=1
+  fi
   rm -rf "$outside"
   cp "$granted/written.json" "$WORK/reused.json" || return 1
   check reused 2 "a file is already at the evidence path" "$EXEC" --verify "$WORK/reused.json" \

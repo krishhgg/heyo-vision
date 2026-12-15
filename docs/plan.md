@@ -88,6 +88,7 @@ What the app writes to disk:
 2. Numeric logs: gaze error, signals, firings, episodes, help-wanted labels (hotkey timestamps and switches to listed assistant apps), comparison runs (arm IDs, rankings, token counts, latency and cost), live offer outcomes, capture gaps, marks and daily counts. These hold numbers, timestamps, bundle IDs, and signal, detector, rule, arm and provider identifiers, and may include click positions and gaze estimates.
 3. Captured contexts and answers: full screenshots, crops, typed questions and model answers. Crops are also saved for queued signals and shadow episodes, without a question being asked, so they can be reviewed. All of these live under the app's Application Support folder, are excluded from Time Machine, are deleted after 14 days, and can be exported or deleted at once from the menu.
 4. Verification evidence: a random run identifier, OS and build identifiers, permission states, capability results and contacted hostnames.
+5. Probe logs: clock times, permission states, the session's lock and console keys, capability delivery and failure kinds, failure error codes, skipped capability names, notice names, measured durations, phase names, the probe's start and end, step names and their confirmations, and the word `torn` after a line an earlier process left unfinished.
 
 When the app calls a model. Only after one of these user actions:
 
