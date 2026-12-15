@@ -135,7 +135,10 @@ public struct GateReadings: Sendable {
 
   private var focus: (ticket: FocusTicket, reading: Reading<FocusedElement?>)?
   /// Whether this user's session is off the console, from the dictionary or a notice.
-  private var offConsole: Timed<Bool>?
+  private var offConsole: Timed<Bool>? { didSet { resignedWithNoTime = false } }
+  /// A notice that the session resigned whose clock sample failed, so it cannot expire by age. It
+  /// holds until anything sets or discards `offConsole`.
+  private var resignedWithNoTime = false
   private var permissions: Timed<[CaptureStream: StreamAvailability]>?
   /// The serial of the poll that `permissions` came from.
   private var permissionSerial = 0
@@ -152,6 +155,8 @@ public struct GateReadings: Sendable {
   private var serial = 0
   /// The previous time the gate was given, which the next one is compared with.
   private var latest: GateTime?
+  /// The newest time this boot has shown. A time before it cannot confirm or end a notice.
+  private var newest: Int64?
   /// The time slept at the newest time that neither went back nor shrank.
   private var usableSlept: Int64?
   /// The continuous clock read of the first failed sample, for when no sample has succeeded.
@@ -208,7 +213,9 @@ public struct GateReadings: Sendable {
   /// Keeps what the session dictionary said, from a read that started at `time`. Nil means that
   /// the dictionary could not be copied. A read that started before the previous time may have
   /// sampled the dictionary before a notice. It can show a lock, it discards every reading, and
-  /// neither it nor its time is kept.
+  /// neither it nor its time is kept. A read whose time is not usable, or is before the newest
+  /// time the gate has seen, is kept as a reading but neither confirms a lock notice nor ends a
+  /// lock.
   public mutating func recordSession(_ observation: SessionObservation?, at time: GateTime) {
     let state = observation?.state ?? .unreadable
     if let latest, latest.boot == time.boot, time.nanoseconds < latest.nanoseconds {
@@ -216,17 +223,17 @@ public struct GateReadings: Sendable {
       if state == .locked { dictionaryLocked = true }
       return
     }
-    observe(time)
+    let settles = observe(time)
     if state != lastSession { discardFocus() }
     lastSession = state
     switch state {
     case .locked:
       dictionaryLocked = true
-      if lockNotice == .unconfirmed { lockNotice = .confirmed }
-    case .unlocked:
+      if settles, lockNotice == .unconfirmed { lockNotice = .confirmed }
+    case .unlocked where settles:
       dictionaryLocked = false
       if lockNotice == .confirmed { lockNotice = nil }
-    case .offConsole, .unreadable: break
+    case .unlocked, .offConsole, .unreadable: break
     }
     offConsole = Timed(reading: state.offConsole, started: time)
   }
@@ -240,9 +247,10 @@ public struct GateReadings: Sendable {
   }
 
   /// Applies a transition the app heard of from a notification. `time` is nil when the clock
-  /// sample taken for the notice failed.
+  /// sample taken for the notice failed. A wake or an unlock whose time is not usable, or is before
+  /// the newest time the gate has seen, does not end the sleep notice or the lock.
   public mutating func note(_ event: GateEvent, at time: GateTime?) {
-    if let time { observe(time) }
+    let settles = time.map { observe($0) } ?? true
     discardFocus()
     switch event {
     case .focusChanged: break
@@ -250,13 +258,15 @@ public struct GateReadings: Sendable {
       asleep = true
       sleptAtNotice = usableSlept
     case .didWake:
-      asleep = false
+      if settles { asleep = false }
       discardReadings()
     case .locked: lockNotice = .unconfirmed
     case .unlocked:
-      lockNotice = nil
+      if settles { lockNotice = nil }
       offConsole = nil
-    case .sessionResigned: offConsole = latest.map { Timed(reading: .known(true), started: $0) }
+    case .sessionResigned:
+      offConsole = time.map { Timed(reading: .known(true), started: $0) }
+      resignedWithNoTime = time == nil
     case .appActivated, .sessionActivated: offConsole = nil
     }
   }
@@ -297,7 +307,7 @@ public struct GateReadings: Sendable {
     }
     streams[.focusedElement] = live.accessibilityTrusted ? .available : .permissionMissing
     var lock = current(offConsole, Self.maximumAge, at: time)
-    if lockNotice != nil || dictionaryLocked { lock = .known(true) }
+    if lockNotice != nil || dictionaryLocked || resignedWithNoTime { lock = .known(true) }
     if clockFault, lock == .unconfirmed { lock = .unreadable }
     let conditions = CaptureConditions(
       frontmostApp: app, exclusions: live.exclusions, secureInput: .known(live.secureInput),
@@ -352,19 +362,27 @@ public struct GateReadings: Sendable {
     return last.map { $0 != value } ?? false
   }
 
-  /// Compares `time` with the previous time. A time that went back, or whose time slept shrank by
-  /// more than `measurementLimit`, is not usable for a sleep notice. A wake discards every reading.
-  private mutating func observe(_ time: GateTime) {
+  /// Compares `time` with the previous time. A time is not usable when either of its clocks went
+  /// back, which for the host clock means the time slept grew by more than the time that passed,
+  /// or when its time slept shrank by more than `measurementLimit`. That discards every reading.
+  /// So does a wake. Returns whether `time` can confirm or end a notice, which takes a usable time
+  /// that is not before the newest one this boot has shown.
+  @discardableResult
+  private mutating func observe(_ time: GateTime) -> Bool {
     defer { latest = time }
     if let latest, latest.boot != time.boot {
       let kept = (epoch + 1, permissionEpoch + 1, serial)
       self = GateReadings()
       (epoch, permissionEpoch, serial) = kept
-    } else if let latest {
+    }
+    let settles = time.nanoseconds >= newest ?? time.nanoseconds
+    newest = max(newest ?? time.nanoseconds, time.nanoseconds)
+    if let latest, latest.boot == time.boot {
+      let passed = time.nanoseconds - latest.nanoseconds
       let growth = time.sleptNanoseconds - latest.sleptNanoseconds
-      if time.nanoseconds < latest.nanoseconds || growth < -GateTime.measurementLimit.nanoseconds {
+      if passed < 0 || growth > passed || growth < -GateTime.measurementLimit.nanoseconds {
         discardReadings()
-        return
+        return false
       }
       if growth >= Self.wakeEvidence.nanoseconds { discardReadings() }
     }
@@ -377,6 +395,7 @@ public struct GateReadings: Sendable {
         discardReadings()
       }
     }
+    return settles
   }
 
   private mutating func discardReadings() {

@@ -872,6 +872,84 @@ struct GateReadingsTests {
     focus.expect(.unconfirmed, at: ms(10))
   }
 
+  // The review's sequence. A time that went back reaches the gate between a lock notice and a
+  // session read that started before the notice. The read shows the lock, but it is older than the
+  // notice, so it does not confirm it and a later unlocked reading does not end it.
+  @Test func aTimeThatWentBackDoesNotLetAnOlderReadConfirmALockNotice() {
+    var readings = ready()
+    readings.note(.locked, at: ms(20))
+    readings.expectSessionDue(true, at: ms(5))
+    readings.recordSession(locked, at: ms(10))
+    for time in stride(from: Int64(30), through: 430, by: 100) {
+      readings.readAll(at: ms(time))
+      readings.expect(.screenLocked, at: ms(time + 1))
+    }
+    readings.note(.unlocked, at: ms(440))
+    readings.readAll(at: ms(441))
+    readings.expect(nil, at: ms(442))
+  }
+
+  // The review's sequence. A wake or an unlock notice timed before the newest time the gate has
+  // seen does not end the sleep notice or the lock that came after it.
+  @Test func aNoticeTimedBeforeALaterStopDoesNotEndIt() {
+    var asleep = ready()
+    asleep.note(.willSleep, at: ms(20))
+    asleep.note(.didWake, at: ms(10))
+    asleep.readAll(at: ms(30))
+    asleep.expect(.sleep, at: ms(31))
+    asleep.note(.didWake, at: ms(40))
+    asleep.readAll(at: ms(41))
+    asleep.expect(nil, at: ms(42))
+    var lock = ready()
+    lock.note(.locked, at: ms(20))
+    lock.note(.unlocked, at: ms(10))
+    lock.readAll(at: ms(30))
+    lock.expect(.screenLocked, at: ms(31))
+    lock.note(.unlocked, at: ms(40))
+    lock.readAll(at: ms(41))
+    lock.expect(nil, at: ms(42))
+  }
+
+  // The review's sequence. The first thing a new gate hears is that the session resigned, and the
+  // clock sample for the notice failed. The notice still holds, so a failed focus read after it
+  // reports the lock, which comes first in the gate's order, and not a fault.
+  @Test func aResignationWithNoTimeHoldsUntilTheNextSessionReading() {
+    var readings = GateReadings()
+    readings.note(.sessionResigned, at: nil)
+    let ticket = readings.startFocusRead(frontmostApp: .known(editor), at: ms(2))
+    readings.finish(ticket, .unreadable, kept: true)
+    readings.expect(.screenLocked, at: ms(3))
+    readings.expect(.screenLocked, at: ms(3 + maximumAge))
+    readings.readAll(at: ms(400))
+    readings.expect(nil, at: ms(401))
+  }
+
+  // The time slept cannot grow by more than the time that passed. A time that says so has a host
+  // clock that went back, and it discards the readings like a time that went back.
+  @Test func aHostClockThatWentBackDiscardsEveryReading() {
+    var readings = ready(at: ms(1_010))
+    readings.expect(nil, at: ms(1_010))
+    readings.expect(.unconfirmed, at: ms(1_011, slept: 6))
+    readings.readAll(at: ms(1_012, slept: 6))
+    readings.expect(nil, at: ms(1_013, slept: 6))
+  }
+
+  // A session reading whose time slept shrank is a bad measurement. It can show a lock, and it
+  // neither confirms a lock notice nor ends a lock.
+  @Test func aSessionReadingWithABadTimeNeitherConfirmsNorEndsALock() {
+    var readings = ready(at: ms(100, slept: 50))
+    readings.note(.locked, at: ms(110, slept: 50))
+    readings.recordSession(locked, at: ms(120, slept: 40))
+    readings.readAll(at: ms(130, slept: 40))
+    readings.expect(.screenLocked, at: ms(131, slept: 40))
+    var shown = ready(at: ms(100, slept: 50))
+    shown.recordSession(locked, at: ms(110, slept: 50))
+    shown.recordSession(unlocked, at: ms(120, slept: 40))
+    shown.expect(.screenLocked, at: ms(121, slept: 40))
+    shown.readAll(at: ms(130, slept: 40))
+    shown.expect(nil, at: ms(131, slept: 40))
+  }
+
   // The review's sequence. A decision at 130 ms, then a clock sample at 120 ms reaches
   // `sessionIsDue(at:)` first, as when the app asks before it decides. The question applies the
   // time, so the time that went back discards the readings and the next decision stops.
