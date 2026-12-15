@@ -41,7 +41,7 @@ final class LiveCaptureGate {
   @ObservationIgnored private var exclusionsObservation: NSKeyValueObservation?
   @ObservationIgnored private var readingFocus = false
   @ObservationIgnored private var focusObserver: FocusChangeObserver!
-  @ObservationIgnored private var observers: [any NSObjectProtocol] = []
+  @ObservationIgnored private var observers: [(NotificationCenter, any NSObjectProtocol)] = []
   @ObservationIgnored private var loops: [Task<Void, Never>] = []
 
   init(defaults: UserDefaults = .standard) {
@@ -80,6 +80,7 @@ final class LiveCaptureGate {
 
   isolated deinit {
     for loop in loops { loop.cancel() }
+    for (center, token) in observers { center.removeObserver(token) }
   }
 
   /// Whether `stream` may record at this moment. The cheap conditions are read again here, so a
@@ -214,7 +215,7 @@ final class LiveCaptureGate {
       let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
         MainActor.assumeIsolated { self?.note(event) }
       }
-      observers.append(token)
+      observers.append((center, token))
     }
   }
 }
