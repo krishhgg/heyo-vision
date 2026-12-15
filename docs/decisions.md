@@ -28,4 +28,10 @@ The runner image lists `/Applications/Xcode_26.4.1.app`, which matches the devel
 
 ## What the privacy check can and cannot see
 
-The check matches named networking APIs in source and in symbol tables. It does not catch every way to reach the network, for example `Data(contentsOf:)` with a remote URL. The `verify` run's host log covers that case. The media check matches file extensions and content types, so a recorded stream in a new format needs its extension added to the script. Section 0, pull request 1.
+The check matches named networking APIs in source, in symbol tables and in linked frameworks. The list covers URL loading, the Network framework, sockets, DNS, Bonjour, web views and peer-to-peer sessions. It does not catch every way to reach the network, for example `Data(contentsOf:)` with a remote URL. The `verify` run's host log covers that case.
+
+The source check removes comments first, so a comment may name a networking API. A string literal that names one still fails. In source, `connect`, `bind`, `listen` and `accept` are not matched, because they are ordinary names for a project's own functions. The binary check matches their C symbols.
+
+The media check matches image, video and audio files by extension and by content type. A text data file such as JSON or CSV counts as recorded input when it holds both a timestamp field and an input field such as cursor, click, scroll or gaze. Other data files pass. A recording in a binary format is not recognized, so recordings belong in `Fixtures/` and must be synthetic.
+
+Every check exits with an error when a tool it depends on fails, so a broken tool cannot produce a pass. Section 0, pull request 1.
