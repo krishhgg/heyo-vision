@@ -81,10 +81,15 @@ public struct LiveConditions: Equatable, Sendable {
   public var accessibilityTrusted: Bool
   public var focusObservation: FocusObservation
   public var paused: Bool
+  /// The frontmost app's process ID at each point where the app took it during the decision. They
+  /// differ when the frontmost app changed during the reads. Two instances of an app can share a
+  /// bundle ID, so the process IDs are compared.
+  public var frontmostProcessIDs: [Int32?]
 
   public init(
     frontmostApp: Reading<String>, exclusions: Reading<ExclusionList>, secureInput: Bool,
-    accessibilityTrusted: Bool, focusObservation: FocusObservation, paused: Bool
+    accessibilityTrusted: Bool, focusObservation: FocusObservation, paused: Bool,
+    frontmostProcessIDs: [Int32?] = []
   ) {
     self.frontmostApp = frontmostApp
     self.exclusions = exclusions
@@ -92,6 +97,7 @@ public struct LiveConditions: Equatable, Sendable {
     self.accessibilityTrusted = accessibilityTrusted
     self.focusObservation = focusObservation
     self.paused = paused
+    self.frontmostProcessIDs = frontmostProcessIDs
   }
 }
 
@@ -275,11 +281,14 @@ public struct GateReadings: Equatable, Sendable {
 
   /// Decides at `time` from the readings that still count and the conditions read just now. A
   /// change of frontmost app, of Accessibility trust, of focus observation or of the pause switch
-  /// since the last call is a transition and discards the focus reading first.
+  /// since the last call is a transition and discards the focus reading first. A frontmost app
+  /// that changed during the reads is a transition too, and makes the decision `unconfirmed`.
   public mutating func decide(_ live: LiveConditions, at time: GateTime) -> CaptureDecision {
     let app = live.frontmostApp.checkedBundleID
     observe(time)
+    let heldStill = Set(live.frontmostProcessIDs).count <= 1
     let changes = [
+      !heldStill,
       Self.changed(&lastApp, to: app), Self.changed(&lastTrusted, to: live.accessibilityTrusted),
       Self.changed(&lastObservation, to: live.focusObservation),
       Self.changed(&lastPaused, to: live.paused),
@@ -291,7 +300,8 @@ public struct GateReadings: Equatable, Sendable {
     }
     streams[.focusedElement] = live.accessibilityTrusted ? .available : .permissionMissing
     let conditions = CaptureConditions(
-      frontmostApp: app, exclusions: live.exclusions, secureInput: .known(live.secureInput),
+      frontmostApp: heldStill ? app : .unconfirmed, exclusions: live.exclusions,
+      secureInput: .known(live.secureInput),
       focusedElement: focusReading(live, under: app, at: time),
       screenLocked: lockNotice != nil || dictionaryLocked
         ? .known(true) : current(offConsole, Self.maximumAge, at: time),

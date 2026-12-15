@@ -810,6 +810,17 @@ struct GateReadingsTests {
     asleep.expect(.sleep, at: later)
   }
 
+  // The frontmost app can change while the app takes the other readings, and two instances of an
+  // app can share a bundle ID. When the process IDs taken at the start, from the focus observer
+  // and at the end differ, the decision is refused and the focus reading is discarded.
+  @Test func aFrontmostAppThatChangesDuringADecisionRefusesIt() {
+    var readings = ready()
+    readings.expect(.unconfirmed, live { $0.frontmostProcessIDs = [1, 1, 2] }, at: ms(10))
+    readings.expect(.unconfirmed, live { $0.frontmostProcessIDs = [2, 2, 2] }, at: ms(11))
+    readings.read(at: ms(12))
+    readings.expect(nil, live { $0.frontmostProcessIDs = [2, 2, 2] }, at: ms(13))
+  }
+
   @Test func eachIntervalLeavesRoomBeforeItsReadingExpires() {
     #expect(GateReadings.readInterval * 3 <= GateReadings.maximumAge)
     #expect(GateReadings.permissionInterval * 3 <= GateReadings.permissionMaximumAge)

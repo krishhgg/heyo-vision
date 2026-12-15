@@ -17,7 +17,8 @@ final class FocusChangeObserver {
   private static weak var active: FocusChangeObserver?
 
   private let onChange: @MainActor () -> Void
-  private var target: pid_t?
+  /// The process ID that `follow(_:)` was last given.
+  private(set) var target: pid_t?
   private var observer: AXObserver?
   private var registering = false
   private var failedAt: ContinuousClock.Instant?

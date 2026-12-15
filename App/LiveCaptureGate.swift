@@ -84,22 +84,29 @@ final class LiveCaptureGate {
   }
 
   /// Reads the lock state when it is due, or whenever `readingSession` is set, and the cheap
-  /// conditions, then decides. The decision is timed after every read, so a slow read cannot make
-  /// the readings look younger than they are.
+  /// conditions, then decides. The frontmost app is taken again after the other reads, and a
+  /// change during them refuses the decision. The decision is timed after every read, so a slow
+  /// read cannot make the readings look younger than they are.
   @discardableResult
   private func refresh(readingSession: Bool = false) -> CaptureDecision {
-    let front = NSWorkspace.shared.frontmostApplication
-    focusObserver.follow(front?.processIdentifier)
+    let start = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    focusObserver.follow(start)
     let sessionStart = now()
     if readingSession || readings.sessionIsDue(at: sessionStart) {
       readings.recordSession(Self.readSession(), at: sessionStart)
     }
+    let exclusions = currentExclusions()
+    let secureInput = IsSecureEventInputEnabled()
+    let trusted = AXIsProcessTrusted()
+    let observation = focusObserver.observation
+    let front = NSWorkspace.shared.frontmostApplication
     let live = LiveConditions(
       frontmostApp: front?.bundleIdentifier.map(Reading.known) ?? .unreadable,
-      exclusions: currentExclusions(), secureInput: IsSecureEventInputEnabled(),
-      accessibilityTrusted: AXIsProcessTrusted(), focusObservation: focusObserver.observation,
-      paused: paused)
+      exclusions: exclusions, secureInput: secureInput, accessibilityTrusted: trusted,
+      focusObservation: observation, paused: paused,
+      frontmostProcessIDs: [start, focusObserver.target, front?.processIdentifier])
     let next = readings.decide(live, at: now())
+    focusObserver.follow(front?.processIdentifier)
     if next != decision { decision = next }
     if next.shared == .unconfirmed { readFocus() }
     return next
