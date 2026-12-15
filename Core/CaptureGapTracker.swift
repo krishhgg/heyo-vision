@@ -17,6 +17,13 @@ public struct CaptureGapTracker: Equatable, Sendable {
   public private(set) var latest: RecordTime?
   /// The serial of the last `GateDecision` applied.
   private var applied: Int?
+  /// The decisions that wait for a clock sample to bound the moment of a failed one, in order.
+  private var waiting: [Waiting] = []
+
+  private struct Waiting: Equatable, Sendable {
+    var decision: GateDecision
+    var date: Date
+  }
 
   public init() {}
 
@@ -51,48 +58,86 @@ public struct CaptureGapTracker: Equatable, Sendable {
   /// clock when it was made. The last decision applied, and any the gate made before it, are
   /// ignored until a flush or a decision from another boot. A stream that the previous decision
   /// allowed and whose `validUntil` this one came at or after first stops as `unconfirmed`, at the
-  /// host time the decision gives for it, when that is before the decision's own. A decision whose
-  /// clock sample failed is placed at the host time it gives, which is late by any time the Mac
-  /// slept since the last time the gate counted. No moment is placed before the newest decision applied in
-  /// the same boot, so the decisions that follow a late one are placed at its moment until their
-  /// host time passes it. Each moment the tracker places takes a wall clock counted forward on the
-  /// host clock from the newest decision applied in the same boot, and never past `date`. When
-  /// there is none, the wall clock is counted back from `date`. A decision with no boot, made
-  /// before the gate had any time, changes nothing.
+  /// host time the decision gives for it, when that is before the decision's own. That moment
+  /// takes a wall clock counted forward on the host clock from the newest decision applied in the
+  /// same boot, and never past `date`. When there is none, the wall clock is counted back from
+  /// `date`. A decision with no boot, made before the gate had any time, changes nothing.
+  ///
+  /// A decision whose clock sample failed gives a host time that is late by any time the Mac
+  /// slept since the last time the gate counted. So it waits, and returns nothing, until a decision
+  /// made at a time that counted, or a flush. Decisions that come while one waits wait behind it.
+  /// When its host time is not after that later decision's, or that decision is from another
+  /// boot, it is placed there. When it is after, the Mac slept before the failed read, and it is
+  /// placed at the later decision's host time less the time between the two continuous reads. A
+  /// stream's `unconfirmed` moment moves back with it. `open` and `latest` do not show a waiting
+  /// decision. No moment is placed before the newest decision applied in the same boot.
   public mutating func apply(_ decision: GateDecision, date: Date) -> [CaptureGap] {
+    guard let boot = decision.boot, let host = decision.host else { return [] }
+    let counted = decision.time != nil && decision.read != nil
+    guard counted || (decision.time != nil && waiting.isEmpty) else {
+      waiting.append(Waiting(decision: decision, date: date))
+      return []
+    }
+    let before = settle(boot: boot, host: host, read: counted ? decision.read : nil)
+    return before + place(decision, date: date, at: host)
+  }
+
+  /// Places every waiting decision. `host` and `read` are those of a later moment in `boot`.
+  private mutating func settle(boot: UUID, host: MonotonicTime, read: Int64?) -> [CaptureGap] {
+    var closed: [CaptureGap] = []
+    for entry in waiting {
+      var moment = entry.decision.host ?? host
+      if entry.decision.time == nil, entry.decision.boot == boot, host < moment {
+        let passed = read.flatMap { later in entry.decision.read.map { later - $0 } } ?? 0
+        moment = MonotonicTime(nanoseconds: max(0, host.nanoseconds - max(0, passed)))
+      }
+      closed += place(entry.decision, date: entry.date, at: moment)
+    }
+    waiting = []
+    return closed
+  }
+
+  /// Applies `decision` with its own moment at `moment`, which is its host time or earlier.
+  private mutating func place(_ decision: GateDecision, date: Date, at moment: MonotonicTime)
+    -> [CaptureGap]
+  {
     guard let boot = decision.boot, let host = decision.host else { return [] }
     let known = latest.flatMap { $0.boot == boot ? $0 : nil }
     if known != nil, let applied, decision.serial <= applied { return [] }
     applied = decision.serial
-    func at(_ moment: MonotonicTime) -> RecordTime {
-      let moment = max(moment, known?.monotonic ?? moment)
-      var wall = date.addingTimeInterval(-Double(host.nanoseconds - moment.nanoseconds) / 1e9)
-      if let known, known.monotonic <= moment {
+    let moment = max(moment, known?.monotonic ?? moment)
+    func at(_ start: MonotonicTime) -> RecordTime {
+      let start = max(start, known?.monotonic ?? start)
+      var wall = date.addingTimeInterval(-Double(moment.nanoseconds - start.nanoseconds) / 1e9)
+      if let known {
         // In whole milliseconds, which a record keeps exactly, so counting forward loses nothing.
         let base = (known.date.timeIntervalSinceReferenceDate * 1000).rounded()
-        let ahead = Double((moment.nanoseconds - known.monotonic.nanoseconds) / 1_000_000)
+        let ahead = Double((start.nanoseconds - known.monotonic.nanoseconds) / 1_000_000)
         wall = min(date, Date(timeIntervalSinceReferenceDate: (base + ahead) / 1000))
       }
-      return RecordTime(boot: boot, monotonic: moment, date: wall)
+      return RecordTime(boot: boot, monotonic: start, date: wall)
     }
     var closed: [CaptureGap] = []
     var stops = known == nil ? [:] : open.mapValues(\.reason)
-    let lapses = decision.lapses.filter { $0.value < host }.sorted { $0.value < $1.value }
+    let back = host.nanoseconds - moment.nanoseconds
+    let lapses = decision.lapses.mapValues { MonotonicTime(nanoseconds: $0.nanoseconds - back) }
+      .filter { $0.value < moment }.sorted { $0.value < $1.value }
     for (stream, start) in lapses {
       stops[stream] = stops[stream] ?? .unconfirmed
       closed += apply(CaptureDecision(shared: nil, stops: stops), at: at(start))
     }
-    let placed = decision.time == nil || known.map { host < $0.monotonic } == true
-    let time = placed ? at(host) : RecordTime(boot: boot, monotonic: host, date: date)
+    let time = RecordTime(boot: boot, monotonic: moment, date: date)
     return closed + apply(decision.answer, at: time)
   }
 
   /// Closes every open gap, as at quit, and returns them. The next decision counts as a first.
   /// A time before the newest decision, or in another boot, closes them at the newest decision.
+  /// A waiting decision is placed first, no later than `time` when `time` is in its boot.
   public mutating func flush(at time: RecordTime) -> [CaptureGap] {
-    guard let latest else { return [] }
+    var closed = settle(boot: time.boot, host: time.monotonic, read: nil)
+    guard let latest else { return closed }
     let end = time.boot == latest.boot && time.monotonic >= latest.monotonic ? time : latest
-    let closed = CaptureStream.allCases.compactMap { stream in
+    closed += CaptureStream.allCases.compactMap { stream in
       open[stream].map { CaptureGap(stream: stream, reason: $0.reason, start: $0.start, end: end) }
     }
     open = [:]

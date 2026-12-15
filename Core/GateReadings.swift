@@ -8,13 +8,16 @@ import Foundation
 /// memberwise initializer checks nothing and is internal. Outside `Core` the only way to make one
 /// is `init(boot:continuous:uptimeBefore:uptimeAfter:)`, so both counts are at least zero and the
 /// time slept is never more than the time since boot.
-public struct GateTime: Sendable {
+public struct GateTime: Equatable, Sendable {
   /// The widest span between the two uptime reads that `GateTime` accepts.
   public static let measurementLimit = Duration.milliseconds(1)
 
   public let boot: UUID
   public let nanoseconds: Int64
   public let sleptNanoseconds: Int64
+  /// The continuous clock read the time was made from. It is before `nanoseconds` when the
+  /// uptime midpoint read past it.
+  let read: Int64
 }
 
 extension GateTime {
@@ -31,7 +34,9 @@ extension GateTime {
     guard uptime <= continuous || uptime - continuous <= limit,
       let elapsed = Int64(exactly: max(continuous, uptime))
     else { return nil }
-    self.init(boot: boot, nanoseconds: elapsed, sleptNanoseconds: elapsed - Int64(uptime))
+    self.init(
+      boot: boot, nanoseconds: elapsed, sleptNanoseconds: elapsed - Int64(uptime),
+      read: Int64(continuous))
   }
 
   /// The same moment on the host clock, which stops during sleep and which sample timestamps use.
@@ -345,9 +350,10 @@ public struct GateReadings: Sendable {
 
   /// Decides at `time` from the readings that still count and the conditions read just now.
   public mutating func decide(_ live: LiveConditions, at time: GateTime) -> GateDecision {
-    observe(time)
+    let counted = observe(time)
     let now = time.boot == latest?.boot ? time.nanoseconds : nil
-    return record(conclude(live, at: time, clockFault: false), at: time, now: now)
+    let answer = conclude(live, at: time, clockFault: false)
+    return record(answer, at: time, now: now, read: counted ? time.read : nil)
   }
 
   /// Decides when the clock sample for this decision failed, from the one continuous clock read
@@ -363,7 +369,8 @@ public struct GateReadings: Sendable {
     let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
     failedRead = max(failedRead ?? 0, Int64(clamping: continuous))
     let answer = conclude(live, at: nil, clockFault: fault)
-    return record(answer, at: nil, now: Int64(clamping: continuous))
+    let read = Int64(clamping: continuous)
+    return record(answer, at: nil, now: read, read: read)
   }
 
   /// Takes the conditions a refresh pass read before its clock sample failed, when the app
@@ -382,10 +389,10 @@ public struct GateReadings: Sendable {
   /// the clock that runs through sleep, or the continuous read of a failed sample, and nil for a
   /// time from another boot. The newest time stands in when it is later. A stream whose previous
   /// decision's `validUntil` is not after that has its span ended first, and so does every stream
-  /// `answer` stops.
-  private mutating func record(_ answer: CaptureDecision, at time: GateTime?, now: Int64?)
-    -> GateDecision
-  {
+  /// `answer` stops. `read` is the decision's `read`.
+  private mutating func record(
+    _ answer: CaptureDecision, at time: GateTime?, now: Int64?, read: Int64?
+  ) -> GateDecision {
     let reached = max(now ?? 0, newest?.time ?? 0)
     // Turns a time on the clock that runs through sleep into host time, as if the Mac had not
     // slept since the last time that counted.
@@ -421,7 +428,7 @@ public struct GateReadings: Sendable {
     }
     let decision = GateDecision(
       answer: answer, time: time, boot: latest?.boot, host: host, spans: spans, lapses: lapses,
-      serial: serial)
+      serial: serial, read: read)
     previous = decision
     return decision
   }
@@ -520,9 +527,10 @@ public struct GateReadings: Sendable {
   /// Compares `time` with the previous time and with the newest one this boot has shown on each
   /// clock. A time from a new boot discards everything. A time counts when it is not from a boot
   /// the gate has left, when neither clock went back against either, which for the host clock and
-  /// the previous time means the time slept grew by no more than the time that passed, when it is
-  /// not before the continuous read of a failed sample in this boot, and when its time slept did
-  /// not shrink by more than `measurementLimit`. A time that does not count discards every reading.
+  /// the previous time means the time slept grew by no more than the time that passed, when its
+  /// own continuous read is not before that of a failed sample in this boot, and when its time
+  /// slept did not shrink by more than `measurementLimit`. A time that does not count discards
+  /// every reading.
   /// So does a wake. Returns whether `time` counts. Only a read that starts at such a time can
   /// allow capture, only such a time confirms or ends a notice, and only such a time counts toward
   /// the growth that ends a sleep notice.
@@ -543,7 +551,7 @@ public struct GateReadings: Sendable {
     }
     let host = time.nanoseconds - time.sleptNanoseconds
     var counts = newest.map { time.nanoseconds >= $0.time && host >= $0.host } ?? true
-    if time.nanoseconds < failedRead ?? 0 { counts = false }
+    if time.read < failedRead ?? 0 { counts = false }
     newest = (max(newest?.time ?? 0, time.nanoseconds), max(newest?.host ?? 0, host))
     if let latest, latest.boot == time.boot {
       let passed = time.nanoseconds - latest.nanoseconds

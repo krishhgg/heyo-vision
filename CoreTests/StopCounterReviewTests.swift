@@ -124,12 +124,13 @@ struct StopCounterReviewTests {
     _ = tracker.apply(secure, date: wall(200))
     // Secure input ends just before the clock fails at +5000. There has been no sleep.
     let failure = gate.decide(live(), clockFailedAt: UInt64(t(5000).nanoseconds))
-    let closed = tracker.apply(failure, date: wall(5000))
-    let earlier = try #require(closed.first { $0.stream == .gaze && $0.reason == .secureInput })
-    #expect(earlier.end.monotonic >= t(4700).host)
+    // The failed decision waits for the next time that counts, which bounds its moment.
+    #expect(tracker.apply(failure, date: wall(5000)).isEmpty)
     let gaps = tracker.apply(gate.refreshReview(t(5010)), date: wall(5010))
+    let earlier = try #require(gaps.first { $0.stream == .gaze && $0.reason == .secureInput })
+    #expect(earlier.end.monotonic == t(5000).host)
     let fault = try #require(gaps.first { $0.stream == .gaze && $0.reason == .captureFault })
-    #expect(fault.start.monotonic >= t(4700).host)
+    #expect(fault.start.monotonic == t(5000).host)
   }
 }
 

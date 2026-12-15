@@ -356,9 +356,10 @@ struct StopCounterTests {
     }
   }
 
-  // A failed clock sample stops every stream with no time. Its gap sits at the newest host time
-  // the gate has seen plus the time on the other clock since then, and when it comes after
-  // `validUntil`, the gap starts there.
+  // A failed clock sample stops every stream with no time. The tracker holds the decision until
+  // a time that counts, or a flush, bounds its moment. With no sleep, its gap sits at the newest
+  // host time the gate has seen plus the time on the other clock since then, and when it comes
+  // after `validUntil`, the gap starts there.
   @Test func aFailedClockDecisionIsAStopWithNoTime() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
@@ -370,9 +371,11 @@ struct StopCounterTests {
     #expect(soon.host == host(10_100))
     #expect(soon.answer.shared == .unconfirmed)
     #expect(board.decision(for: .input, sampling: { at(10_100) }) == nil)
-    let opened = tracker.apply(soon, date: date(10_100))
-    #expect(opened.isEmpty)
-    #expect(tracker.open[.input] == .init(reason: .unconfirmed, start: record(10_100)))
+    #expect(tracker.apply(soon, date: date(10_100)).isEmpty)
+    #expect(tracker.open.isEmpty)
+    let opened = tracker.apply(gate.refresh(at: at(10_150)), date: date(10_150))
+    #expect(opened.map(\.reason) == Array(repeating: .unconfirmed, count: 4))
+    #expect(opened.allSatisfy { $0.start == record(10_100) && $0.end == record(10_150) })
     var lapsed = GateReadings()
     var lapsedTracker = CaptureGapTracker()
     _ = lapsedTracker.apply(lapsed.refresh(at: at(10_000)), date: date(10_000))
@@ -385,7 +388,9 @@ struct StopCounterTests {
     #expect(late.host == host(10_450))
     #expect(late.lapses[.input] == host(10_400))
     #expect(lapsedTracker.apply(late, date: date(10_450)).isEmpty)
-    #expect(lapsedTracker.open[.input] == .init(reason: .unconfirmed, start: record(10_400)))
+    let flushed = lapsedTracker.flush(at: record(10_460))
+    #expect(flushed.map(\.reason) == Array(repeating: .unconfirmed, count: 4))
+    #expect(flushed.allSatisfy { $0.start == record(10_400) && $0.end == record(10_460) })
     // When the newest time is before `validUntil`, the gap still starts at its host time, worked
     // out as if the Mac had not slept since the newest time.
     var fault = GateReadings()
@@ -397,11 +402,13 @@ struct StopCounterTests {
     let faulted = fault.decide(live(), clockFailedAt: UInt64(at(10_500).nanoseconds))
     #expect(faulted.answer.shared == .captureFault)
     #expect(faulted.lapses[.input] == host(10_400))
-    let lapse = faultTracker.apply(faulted, date: date(10_500))
+    #expect(faultTracker.apply(faulted, date: date(10_500)).isEmpty)
+    let lapse = faultTracker.apply(fault.refresh(at: at(10_600)), date: date(10_600))
     #expect(
-      lapse.map { [$0.start, $0.end] }
-        == Array(repeating: [record(10_400), record(10_500)], count: 4))
-    #expect(faultTracker.open[.input] == .init(reason: .captureFault, start: record(10_500)))
+      lapse.map(\.reason)
+        == Array(repeating: .unconfirmed, count: 4) + Array(repeating: .captureFault, count: 4))
+    #expect(lapse.prefix(4).allSatisfy { $0.start == record(10_400) && $0.end == record(10_500) })
+    #expect(lapse.suffix(4).allSatisfy { $0.start == record(10_500) && $0.end == record(10_600) })
     // A time whose host clock went back does not count, and the time slept it shows does not
     // place a later failed decision early.
     var glitch = GateReadings()
@@ -417,27 +424,95 @@ struct StopCounterTests {
   }
 
   // The Mac sleeps for a second with no notice, and the first clock sample after the wake fails.
-  // The failed decision is placed as if the Mac had not slept, a second late. The next decision
-  // has an earlier host time, and the tracker places it at the late moment instead of ignoring
-  // it. A decision the gate made earlier is ignored.
-  @Test func aDecisionAfterALateFailedOneIsPlacedAtItsMoment() {
+  // The failed decision gives a host time a second late. The next decision counts, and the
+  // tracker places the failed one at that decision's host time less the 100 ms between the two
+  // continuous reads, which is its real moment. The lapse moves back with it and stops at the
+  // previous decision. A decision the gate made earlier is ignored.
+  @Test func aFailedDecisionAfterASleepIsPlacedFromTheNextTimeThatCounts() {
     var gate = GateReadings()
     var tracker = CaptureGapTracker()
     _ = tracker.apply(gate.refresh(at: at(10_000)), date: date(10_000))
     let failed = gate.decide(live(), clockFailedAt: UInt64(at(11_100).nanoseconds))
     #expect(failed.host == host(11_100))
-    let lapse = tracker.apply(failed, date: date(11_100))
-    #expect(lapse.count == 4)
-    #expect(lapse.allSatisfy { $0.start == record(10_300) && $0.end == record(11_100) })
+    #expect(tracker.apply(failed, date: date(11_100)).isEmpty)
+    #expect(tracker.latest == record(10_000))
     let woke = gate.refresh(at: at(11_200, slept: 1_000))
     #expect(woke.host == host(10_200))
     let closed = tracker.apply(woke, date: date(11_200))
-    #expect(closed.map(\.reason) == Array(repeating: .captureFault, count: 4))
-    #expect(closed.allSatisfy { $0.start == record(11_100) && $0.end == record(11_100) })
+    let failure = RecordTime(boot: boot, monotonic: host(10_100), date: date(11_100))
+    let wake = RecordTime(boot: boot, monotonic: host(10_200), date: date(11_200))
+    #expect(
+      closed.map(\.reason)
+        == Array(repeating: .unconfirmed, count: 4) + Array(repeating: .captureFault, count: 4))
+    #expect(closed.prefix(4).allSatisfy { $0.start == record(10_000) && $0.end == failure })
+    #expect(closed.suffix(4).allSatisfy { $0.start == failure && $0.end == wake })
     #expect(tracker.open.isEmpty)
-    let again = tracker.apply(failed, date: date(11_300))
-    #expect(again.isEmpty)
+    #expect(tracker.apply(failed, date: date(11_300)).isEmpty)
+    let later = gate.refresh(at: at(11_300, slept: 1_000))
+    #expect(tracker.apply(later, date: date(11_300)).isEmpty)
     #expect(tracker.open.isEmpty)
-    #expect(tracker.latest == record(11_100))
+    #expect(tracker.latest == RecordTime(boot: boot, monotonic: host(10_300), date: date(11_300)))
+  }
+
+  // The clock sample fails and then the Mac sleeps for a second. The failed decision's host time
+  // is not after the next decision's, so it is its real moment and the tracker keeps it.
+  @Test func aFailedDecisionBeforeASleepKeepsItsMoment() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.refresh(at: at(10_000)), date: date(10_000))
+    let failed = gate.decide(live(), clockFailedAt: UInt64(at(10_100).nanoseconds))
+    #expect(tracker.apply(failed, date: date(10_100)).isEmpty)
+    let woke = gate.refresh(at: at(11_300, slept: 1_000))
+    let closed = tracker.apply(woke, date: date(11_300))
+    let wake = RecordTime(boot: boot, monotonic: host(10_300), date: date(11_300))
+    #expect(closed.map(\.reason) == Array(repeating: .unconfirmed, count: 4))
+    #expect(closed.allSatisfy { $0.start == record(10_100) && $0.end == wake })
+  }
+
+  // No time counts again before the app quits. The flush places the waiting decision no later
+  // than its own time, and a decision that comes while one waits waits behind it.
+  @Test func aFlushPlacesAWaitingFailedDecisionNoLaterThanItsTime() {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.refresh(at: at(10_000)), date: date(10_000))
+    let failed = gate.decide(live(), clockFailedAt: UInt64(at(11_100).nanoseconds))
+    #expect(tracker.apply(failed, date: date(11_100)).isEmpty)
+    let again = gate.decide(
+      live { $0.paused = true }, clockFailedAt: UInt64(at(11_120).nanoseconds))
+    #expect(tracker.apply(again, date: date(11_120)).isEmpty)
+    let quit = RecordTime(boot: boot, monotonic: host(10_150), date: date(11_150))
+    let closed = tracker.flush(at: quit)
+    let first = RecordTime(boot: boot, monotonic: host(10_150), date: date(11_100))
+    let second = RecordTime(boot: boot, monotonic: host(10_150), date: date(11_120))
+    #expect(
+      closed.map(\.reason)
+        == Array(repeating: .unconfirmed, count: 4) + Array(repeating: .captureFault, count: 4)
+        + Array(repeating: .userPaused, count: 4))
+    #expect(closed.prefix(4).allSatisfy { $0.start == record(10_000) && $0.end == first })
+    #expect(closed.dropFirst(4).prefix(4).allSatisfy { $0.start == first && $0.end == second })
+    #expect(closed.suffix(4).allSatisfy { $0.start == second && $0.end == quit })
+    #expect(tracker.open.isEmpty)
+    #expect(tracker.latest == nil)
+  }
+
+  // After a sleep the clock sample fails, and then a decision comes with a sample taken before
+  // the failed one. That time does not count, so it cannot bound the failed decision, and both
+  // wait for the next time that counts.
+  @Test func aTimeThatDoesNotCountDoesNotPlaceAWaitingDecision() throws {
+    var gate = GateReadings()
+    var tracker = CaptureGapTracker()
+    _ = tracker.apply(gate.refresh(at: at(10_000)), date: date(10_000))
+    let failed = gate.decide(live(), clockFailedAt: UInt64(at(11_100).nanoseconds))
+    #expect(tracker.apply(failed, date: date(11_100)).isEmpty)
+    let delayed = gate.decide(live(), at: at(11_050, slept: 1_000))
+    #expect(delayed.host == host(10_050))
+    #expect(tracker.apply(delayed, date: date(11_150)).isEmpty)
+    #expect(tracker.latest == record(10_000))
+    let woke = gate.refresh(at: at(11_200, slept: 1_000))
+    let closed = tracker.apply(woke, date: date(11_200))
+    let fault = try #require(closed.first { $0.stream == .input && $0.reason == .captureFault })
+    #expect(fault.start == RecordTime(boot: boot, monotonic: host(10_100), date: date(11_100)))
+    #expect(closed.last?.end == RecordTime(boot: boot, monotonic: host(10_200), date: date(11_200)))
+    #expect(tracker.open.isEmpty)
   }
 }

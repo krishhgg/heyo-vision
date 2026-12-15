@@ -22,7 +22,7 @@ public struct StreamSpan: Equatable, Sendable {
 
 /// A decision of `GateReadings`, with what a capture source needs to check its samples. Only
 /// `GateReadings` makes one.
-public struct GateDecision: Sendable {
+public struct GateDecision: Equatable, Sendable {
   /// Each stream's answer.
   public let answer: CaptureDecision
   /// The time the decision was made at. Nil when the clock sample for it failed.
@@ -42,6 +42,9 @@ public struct GateDecision: Sendable {
   let lapses: [CaptureStream: MonotonicTime]
   /// Orders decisions of one `GateReadings` value.
   let serial: Int
+  /// The continuous clock read of the decision's sample. That is the one read of a failed sample,
+  /// or the read of a time that counted. Nil for a time that did not count.
+  let read: Int64?
 }
 
 /// A sample a capture source holds before it commits it, and the rule for keeping it.
