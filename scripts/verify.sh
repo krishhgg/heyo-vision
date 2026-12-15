@@ -38,8 +38,9 @@ command -v lsof >/dev/null || { echo "verify needs lsof to watch the app's socke
 LSOF=lsof
 command -v uuidgen >/dev/null || { echo "verify needs uuidgen to name each run" >&2; exit 2; }
 
-# Every file the script and the app write goes beneath .local/verify/, which git ignores. The
-# folder must not lead elsewhere through a symlink, and the app refuses any path outside it.
+# Evidence and work files go beneath .local/verify/, which git ignores. The shared lock lives in
+# /tmp. The folder must not lead elsewhere through a symlink, and the app refuses any path
+# outside it.
 VERIFY=$ROOT/.local/verify
 mkdir -p "$VERIFY" || { echo "cannot make $VERIFY" >&2; exit 2; }
 [ "$(cd -P "$VERIFY" && pwd)" = "$VERIFY" ] || { echo "$VERIFY leads elsewhere" >&2; exit 2; }
@@ -116,20 +117,21 @@ WORK=$(mktemp -d "$VERIFY/work-XXXXXX") || { echo "cannot make a folder in $VERI
 # Looks once at the open files of process $1, leaving out mapped program files, and prints the
 # address of each internet socket: the remote end of a connected socket, or the local end of one
 # without a peer, which can still send. Every process has a working folder, so a look that lists
-# no file at all did not work. Returns 1 when the process has exited, and 2 when it is alive and
-# lsof cannot list its files. lsof's own messages go to standard error.
+# no file at all did not work, and a look in which lsof fails may have missed a socket. After
+# either, returns 1 when the process has exited, and 2 when it is alive. lsof's own messages go
+# to standard error.
 look_at_sockets() {
   local files status=0 state
   files=$("$LSOF" -nP -a -p "$1" -d '^txt' -F tn) || status=$?
-  if ! grep -q '^f' <<<"$files"; then
+  awk '/^f/ { inet = 0 } /^tIPv[46]$/ { inet = 1 }
+    inet && /^n/ { name = substr($0, 2); sub(/.*->/, "", name); print name }' <<<"$files"
+  if [ "$status" -ne 0 ] || ! grep -q '^f' <<<"$files"; then
     state=$(ps -o stat= -p "$1") || return 1
     [[ $state != Z* ]] || return 1
-    echo "lsof exited with status $status and listed no file of pid $1," \
+    echo "lsof exited with status $status and may not have listed every file of pid $1," \
       "so its network contact is unknown" >&2
     return 2
   fi
-  awk '/^f/ { inet = 0 } /^tIPv[46]$/ { inet = 1 }
-    inet && /^n/ { name = substr($0, 2); sub(/.*->/, "", name); print name }' <<<"$files"
 }
 
 # Lists the internet sockets of process $1 every 0.1 s until it exits, and appends the address of
@@ -263,9 +265,9 @@ check_watcher() {
     --hosts "$WORK/contact.txt" --run "$(cat "$WORK/granted/run")" --step granted
 }
 
-# Shows that the evaluation refuses evidence from another run and evidence it has judged before,
-# that both modes refuse a path outside .local/verify/, also one that leads out through a
-# symlink, and that the verify mode refuses a path where a file already is and leaves that file.
+# Shows that the evaluation refuses evidence from another run, evidence it has judged before, a
+# path outside .local/verify/ and one that leads out through a symlink, and that the verify mode
+# refuses that symlink and a path where a file already is, and leaves that file.
 check_refusals() {
   local granted=$WORK/granted outside status=0
   local outside_error="evidence and hosts must lie beneath .local/verify/ in a checkout"
@@ -295,19 +297,21 @@ check_refusals() {
   return "$status"
 }
 
-# Shows that a look at the sockets that does not work stops the run while the process is alive. A
-# stand-in for lsof lists no file, as lsof does for a process it may not inspect.
+# Shows that a look at the sockets that does not work stops the run while the process is alive.
+# One stand-in for lsof lists no file, as lsof does for a process it may not inspect. The other
+# lists the working folder and then fails, as a look cut short would.
 check_unobserved() {
-  local helper status=0
-  printf '#!/bin/sh\necho "lsof: cannot inspect the process" >&2\nexit 1\n' >"$WORK/lsof" ||
-    return 1
-  chmod +x "$WORK/lsof" || return 1
+  local helper status=0 listed
   sleep 5 9>&- &
   helper=$!
   LSOF=$WORK/lsof
-  check unobserved 2 \
-    "lsof exited with status 1 and listed no file of pid $helper, so its network contact is unknown" \
-    watch_sockets "$helper" "$WORK/unobserved.txt" "$WORK/none" || status=1
+  for listed in '' 'echo p1; echo fcwd; echo tDIR; echo n/'; do
+    printf '#!/bin/sh\n%s\necho "lsof: cannot inspect the process" >&2\nexit 1\n' "$listed" \
+      >"$WORK/lsof" && chmod +x "$WORK/lsof" || { status=1; break; }
+    check unobserved 2 \
+      "lsof exited with status 1 and may not have listed every file of pid $helper, so its network contact is unknown" \
+      watch_sockets "$helper" "$WORK/unobserved.txt" "$WORK/none" || status=1
+  done
   LSOF=lsof
   kill "$helper" 2>/dev/null || true
   wait "$helper" 2>/dev/null || true
