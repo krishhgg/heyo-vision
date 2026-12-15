@@ -209,6 +209,11 @@ private func removeNest(in folder: URL) throws {
 
 private let emptyLayout = ["captured", "logs", "staging"]
 
+/// The steps of a delete-all, each one a point where the app can be killed.
+enum DeleteAllStep: CaseIterable, Sendable {
+  case committed, movedLogs, movedCaptured, movedStaging, removedPartway, removedAll
+}
+
 struct DiskStoreTests {
   @Test func readsBackWhatItAppended() async throws {
     try await withStore { store, _ in
@@ -887,22 +892,36 @@ struct DiskStoreTests {
     }
   }
 
-  @Test func finishesAnInterruptedDeleteAllWhenItOpens() async throws {
+  @Test(arguments: DeleteAllStep.allCases)
+  func finishesADeleteAllKilledAtAnyStep(step: DeleteAllStep) async throws {
     try await withRoot { root in
       try await reopening(root) { store in
         try await store.append(gap(1, at: try noon()))
+        try await store.addCapture(
+          .input, from: try noon(), until: try noon().addingTimeInterval(9))
         try await store.put(syntheticImage(7), id: "crop-7.png", created: time(try noon()))
       }
-      // The app was killed after delete-all renamed the logs into the staging folder.
-      let staged = root.appending(path: "staging/\(UUID().uuidString)")
-      try fileManager.moveItem(at: root.appending(path: "logs"), to: staged)
+      // A draft that was being written when the app was killed.
+      try syntheticImage(7).write(to: root.appending(path: "staging/draft"))
+      // The app was killed after this step of a delete-all.
+      let deleting = root.appending(path: "deleting")
+      try fileManager.createDirectory(at: deleting, withIntermediateDirectories: false)
+      let moves = ["logs", "captured", "staging"]
+      let moved = DeleteAllStep.allCases.firstIndex(of: step) ?? 0
+      for name in moves.prefix(moved) {
+        try fileManager.moveItem(
+          at: root.appending(path: name), to: deleting.appending(path: "\(name)-1"))
+      }
+      if step == .removedPartway {
+        try fileManager.removeItem(at: deleting.appending(path: "logs-1"))
+      }
+      if step == .removedAll { try fileManager.removeItem(at: deleting) }
 
       try await reopening(root) { reopened in
-        let staging = try fileManager.contentsOfDirectory(
-          atPath: root.appending(path: "staging").path)
-        #expect(staging == [])
+        #expect(try snapshot(root).keys.sorted() == emptyLayout)
         #expect(try await reopened.records(CaptureGap.self).value.isEmpty)
-        #expect(try await reopened.items().value.map(\.id) == ["crop-7.png"])
+        #expect(try await reopened.dailyCounts().value.isEmpty)
+        #expect(try await reopened.items().value.isEmpty)
         try await reopened.append(gap(2, at: try noon()))
         #expect(try await reopened.dailyCounts().value[december15]?.records == ["captureGap": 1])
       }

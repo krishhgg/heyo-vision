@@ -7,10 +7,10 @@ import Foundation
 /// The store holds the root open and locked for its whole life, so a second store on the same
 /// root, in this process or another, fails to open until the first is released. Each open marks
 /// the root excluded from Time Machine, refuses an entry it does not support anywhere under it,
-/// and sets every folder to 0700 and every file to 0600. The logs, the counts and the captured
-/// items are read and written inside folders the store opened itself, never through a symlink.
-/// Every method runs on the actor without suspending, so two calls from different tasks run one
-/// after the other and disk work stays off the main actor.
+/// and sets every folder to 0700 and every file to 0600. Under the root, the store does all its
+/// file work inside folders it opened itself and never follows a symlink. Every method runs on
+/// the actor without suspending, so two calls from different tasks run one after the other and
+/// disk work stays off the main actor.
 public actor DiskStore {
   public nonisolated let root: URL
   let boundary: DayBoundary
@@ -20,13 +20,6 @@ public actor DiskStore {
   let top: Folder
   /// Record counts by kind for each day folder that has been counted since the store opened.
   var counted: [String: [String: Int]] = [:]
-
-  var logs: URL { root.appending(path: "logs", directoryHint: .isDirectory) }
-  var captured: URL { root.appending(path: "captured", directoryHint: .isDirectory) }
-  /// Holds whole files and item folders until they are renamed into place, and folders that
-  /// delete-all is removing. The store empties it when it opens.
-  var staging: URL { root.appending(path: "staging", directoryHint: .isDirectory) }
-  var files: FileManager { .default }
 
   /// One payload kind: its type and a check that a log line reads back as one of its records.
   struct Kind: Sendable {
@@ -71,11 +64,11 @@ public actor DiskStore {
     return (Payload.kind, Kind(type: ObjectIdentifier(type), isReadable: isReadable))
   }
 
-  /// Marks the root excluded from Time Machine, empties the staging folder, which also finishes a
-  /// delete-all that a crash interrupted, sets private modes on everything under the root and
-  /// creates missing folders. Staging holds only drafts, so whatever entry is at its path goes
-  /// first, before anything is checked, and a symlink there is removed without being followed.
-  /// Anywhere else under the root, an unsupported entry stops the open.
+  /// Marks the root excluded from Time Machine, finishes a delete-all that a crash interrupted,
+  /// empties the staging folder, sets private modes on everything under the root and creates
+  /// missing folders. Staging holds only drafts, so whatever entry is at its path goes before
+  /// anything else is checked, and a symlink there is removed without being followed. Anywhere
+  /// else under the root, an unsupported entry stops the open.
   func prepare() throws {
     var url = root
     url.removeAllCachedResourceValues()
@@ -84,6 +77,7 @@ public actor DiskStore {
       values.isExcludedFromBackup = true
       try url.setResourceValues(values)
     }
+    if try top.status(of: "deleting") != nil { try finishDeleteAll() }
     try top.remove("staging")
     guard fchmod(top.descriptor, 0o700) == 0 else { throw top.failure("") }
     try top.restrictModes()
@@ -139,17 +133,25 @@ public actor DiskStore {
     }
   }
 
-  /// Deletes the logs, the counts and the captured items, and leaves empty folders so the store
-  /// works again. Each folder is first renamed into the staging folder, which every open empties,
-  /// so a folder renamed before a crash is removed on the next open. A folder not yet renamed
-  /// survives the crash. The root and its backup exclusion stay.
+  /// Deletes the logs, the counts, the captured items and the staging folder, and leaves empty
+  /// folders so the store works again. The root, its backup exclusion and its lock stay.
   public func deleteAll() throws {
     counted = [:]
-    for folder in [logs, captured] {
-      try files.moveItem(at: folder, to: staging.appending(path: UUID().uuidString))
-    }
-    try files.removeItem(at: staging)
+    _ = try layout("deleting")
+    try finishDeleteAll()
     try prepare()
+  }
+
+  /// Creating `deleting` commits a delete-all. From then on, every open finishes it before the
+  /// store is ready. Each folder that holds data is renamed into `deleting`, under a fresh name
+  /// so a folder left by an earlier attempt is never in the way, and then `deleting` is removed.
+  func finishDeleteAll() throws {
+    try top.setMode(of: "deleting", to: 0o700)
+    let doomed = try top.folder("deleting")
+    for name in ["logs", "captured", "staging"] where try top.status(of: name) != nil {
+      try top.move(name, to: doomed, as: "\(name)-\(UUID().uuidString)", replacing: false)
+    }
+    try top.remove("deleting")
   }
 }
 
