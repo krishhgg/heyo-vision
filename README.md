@@ -14,7 +14,7 @@ macOS 26, Xcode 26.4.1 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`b
 xcodegen generate
 xcodebuild -project Heyo.xcodeproj -scheme Heyo -configuration Debug \
   -destination platform=macOS -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
-swift format lint --strict --recursive Core ModelClient App CoreTests ModelClientTests
+swift format lint --strict --recursive --parallel Core ModelClient App CoreTests AppTests ModelClientTests
 scripts/check-privacy.sh --products build/Build/Products/Debug
 scripts/check-privacy.sh --self-test
 ```
