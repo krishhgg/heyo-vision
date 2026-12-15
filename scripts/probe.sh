@@ -30,7 +30,10 @@ BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$PLIST")
 [ -t 0 ] || { echo "the probe asks the person to act, so it needs a terminal" >&2; exit 2; }
 
 # The probe shares the verify runs' lock, because both use the camera and the bundle identifier.
-exec 9>"/tmp/$BUNDLE_ID.verify.lock"
+# The lock file lives in the user's own temporary folder and is opened for appending.
+LOCKS=$(getconf DARWIN_USER_TEMP_DIR) && [ -d "$LOCKS" ] \
+  || { echo "cannot find the user's temporary folder" >&2; exit 2; }
+exec 9>>"${LOCKS%/}/$BUNDLE_ID.verify.lock"
 lockf -s -t 0 9 || { echo "a verify or probe run holds the lock" >&2; exit 2; }
 
 # The log goes beneath .local/probe/, which git ignores. The folder must not lead elsewhere
