@@ -14,13 +14,14 @@ import Observation
 final class LiveCaptureGate {
   private static let pausedKey = "capturePaused"
   private static let exclusionsKey = "excludedBundleIDs"
-  /// How often the status of the Input Monitoring, Camera and Screen Recording permissions is read
-  /// again. Each status read takes several milliseconds, so it runs off the main actor.
-  private static let permissionInterval = Duration.seconds(1)
   /// How many times a focus read is repeated at once when a transition made its result out of date.
   private static let focusAttempts = 3
+  /// How many times `now()` reads the clocks before it gives up on measuring the time slept.
+  private static let clockAttempts = 3
 
   private(set) var decision: CaptureDecision
+  /// Whether the saved list of excluded apps is not a list of strings, which stops every stream.
+  private(set) var exclusionsInvalid = false
   /// The pause switch. It is saved, so a user who paused stays paused after a relaunch.
   var paused: Bool {
     didSet {
@@ -33,37 +34,46 @@ final class LiveCaptureGate {
   /// The process never outlives a boot, so one identifier for each launch tells boots apart.
   @ObservationIgnored private let boot = UUID()
   @ObservationIgnored private var readings = GateReadings()
-  @ObservationIgnored private var permissions: [CaptureStream: StreamAvailability] = [:]
-  @ObservationIgnored private var exclusionEntries: [String]?
-  @ObservationIgnored private var exclusions = ExclusionList()
+  @ObservationIgnored private var exclusionEntries: Reading<[String]>?
+  @ObservationIgnored private var exclusions: Reading<ExclusionList> = .unconfirmed
   @ObservationIgnored private var readingFocus = false
+  @ObservationIgnored private var slept: Int64 = 0
+  @ObservationIgnored private var focusObserver: FocusChangeObserver!
   @ObservationIgnored private var observers: [any NSObjectProtocol] = []
+  @ObservationIgnored private var loops: [Task<Void, Never>] = []
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     paused = defaults.bool(forKey: Self.pausedKey)
     decision = CaptureGate.decide(CaptureConditions())
+    focusObserver = FocusChangeObserver { [weak self] in self?.note(.focusChanged) }
     // Observers come first, so a change during the first reads is not missed.
     observeNotifications()
     refresh()
-    Task { [weak self] in
-      var deadline = ContinuousClock.now
-      while let gate = self {
-        await gate.readFocus()?.value
-        gate.refresh()
-        deadline = max(deadline + GateReadings.readInterval, .now)
-        try? await Task.sleep(until: deadline)
-      }
-    }
-    Task { [weak self] in
-      while true {
-        let permissions = await PermissionReader.read()
-        guard let gate = self else { return }
-        gate.permissions = permissions
-        gate.refresh()
-        try? await Task.sleep(for: Self.permissionInterval)
-      }
-    }
+    loops.append(
+      Task { [weak self] in
+        var deadline = ContinuousClock.now
+        while let gate = self {
+          gate.refresh()
+          gate.readFocus()
+          deadline = max(deadline + GateReadings.readInterval, .now)
+          do { try await Task.sleep(until: deadline) } catch { return }
+        }
+      })
+    loops.append(
+      Task { [weak self] in
+        while let ticket = self?.startPermissionPoll() {
+          let permissions = await PermissionReader.read()
+          guard let gate = self else { return }
+          gate.readings.finishPermissionRead(ticket, permissions)
+          gate.refresh()
+          do { try await Task.sleep(for: GateReadings.permissionInterval) } catch { return }
+        }
+      })
+  }
+
+  isolated deinit {
+    for loop in loops { loop.cancel() }
   }
 
   /// Whether `stream` may record at this moment. The cheap conditions are read again here, so a
@@ -72,30 +82,38 @@ final class LiveCaptureGate {
     refresh().allows(stream)
   }
 
+  /// Reads the lock state when it is due and the cheap conditions, then decides. The decision is
+  /// timed after every read, so a slow read cannot make the readings look younger than they are.
   @discardableResult
   private func refresh() -> CaptureDecision {
-    let time = now()
-    if readings.sessionIsDue(at: time) { readings.recordSession(Self.readSession(), at: time) }
-    let trusted = AXIsProcessTrusted()
-    var streams = permissions
-    streams[.focusedElement] = trusted ? .available : .permissionMissing
+    let front = NSWorkspace.shared.frontmostApplication
+    focusObserver.follow(front?.processIdentifier)
+    let sessionStart = now()
+    if readings.sessionIsDue(at: sessionStart) {
+      readings.recordSession(Self.readSession(), at: sessionStart)
+    }
     let live = LiveConditions(
-      frontmostApp: Self.frontmostApp(), exclusions: currentExclusions(),
-      secureInput: IsSecureEventInputEnabled(), accessibilityTrusted: trusted, paused: paused,
-      streams: streams)
-    let next = readings.decide(live, at: time)
+      frontmostApp: front?.bundleIdentifier.map(Reading.known) ?? .unreadable,
+      exclusions: currentExclusions(), secureInput: IsSecureEventInputEnabled(),
+      accessibilityTrusted: AXIsProcessTrusted(), focusObservation: focusObserver.observation,
+      paused: paused)
+    let next = readings.decide(live, at: now())
     if next != decision { decision = next }
     if next.shared == .unconfirmed { readFocus() }
     return next
   }
 
+  private func note(_ event: GateEvent) {
+    readings.note(event, at: now())
+    refresh()
+  }
+
   /// Starts reading the focused element off the main actor, unless a read is running. A result
   /// that a transition made out of date is read again at once.
-  @discardableResult
-  private func readFocus() -> Task<Void, Never>? {
-    guard !readingFocus else { return nil }
+  private func readFocus() {
+    guard !readingFocus else { return }
     readingFocus = true
-    return Task {
+    Task {
       defer { readingFocus = false }
       for _ in 0..<Self.focusAttempts {
         let ticket = readings.startFocusRead(frontmostApp: Self.frontmostApp(), at: now())
@@ -106,16 +124,42 @@ final class LiveCaptureGate {
     }
   }
 
-  /// The gate's clock, which keeps counting while the Mac sleeps.
-  private func now() -> GateTime {
-    GateTime(boot: boot, nanoseconds: Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+  private func startPermissionPoll() -> PermissionTicket {
+    readings.startPermissionRead(at: now())
   }
 
-  private func currentExclusions() -> ExclusionList {
-    let entries = defaults.stringArray(forKey: Self.exclusionsKey) ?? []
+  /// The gate's clock, which keeps counting while the Mac sleeps, with the time slept measured
+  /// between two reads of the clock that stops during sleep. When the reads are too far apart
+  /// every time, the last time slept is kept, so no wake is seen until a later measurement.
+  private func now() -> GateTime {
+    var continuous: UInt64 = 0
+    for _ in 0..<Self.clockAttempts {
+      let before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+      continuous = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+      let after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+      if let time = GateTime(
+        boot: boot, continuous: continuous, uptimeBefore: before, uptimeAfter: after)
+      {
+        slept = time.sleptNanoseconds
+        return time
+      }
+    }
+    return GateTime(boot: boot, nanoseconds: Int64(continuous), sleptNanoseconds: slept)
+  }
+
+  /// The defaults with the user's saved entries. A saved value that is not a list of strings is
+  /// unreadable, which stops every stream while the defaults still apply.
+  private func currentExclusions() -> Reading<ExclusionList> {
+    let entries = ExclusionList.savedEntries(defaults.object(forKey: Self.exclusionsKey))
     if entries != exclusionEntries {
-      exclusions = ExclusionList(adding: entries)
+      if case .known(let list) = entries {
+        exclusions = .known(ExclusionList(adding: list))
+      } else {
+        exclusions = .unreadable
+      }
       exclusionEntries = entries
+      let invalid = entries == .unreadable
+      if exclusionsInvalid != invalid { exclusionsInvalid = invalid }
     }
     return exclusions
   }
@@ -124,15 +168,13 @@ final class LiveCaptureGate {
     NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(Reading.known) ?? .unreadable
   }
 
-  /// Whether the screen is locked or this user's session is off the console. The lock key is absent
-  /// while the screen is unlocked. Session data that is missing or of the wrong type is a fault.
-  private static func readSession() -> Reading<Bool> {
-    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-      let onConsole = session[kCGSessionOnConsoleKey] as? Bool
-    else { return .unreadable }
-    guard let lockValue = session["CGSSessionScreenIsLocked"] else { return .known(!onConsole) }
-    guard let locked = lockValue as? Bool else { return .unreadable }
-    return .known(locked || !onConsole)
+  /// The two session fields the gate reads, each told apart by type in `Core`. Nil means that the
+  /// dictionary could not be copied.
+  private static func readSession() -> SessionObservation? {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
+    return SessionObservation(
+      onConsole: SessionField(session[kCGSessionOnConsoleKey]),
+      screenLocked: SessionField(session["CGSSessionScreenIsLocked"]))
   }
 
   private func observeNotifications() {
@@ -149,11 +191,7 @@ final class LiveCaptureGate {
     ]
     for (center, name, event) in events {
       let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated {
-          guard let self else { return }
-          self.readings.note(event, at: self.now())
-          self.refresh()
-        }
+        MainActor.assumeIsolated { self?.note(event) }
       }
       observers.append(token)
     }

@@ -13,7 +13,7 @@ struct MenuBarApp: App {
   var body: some Scene {
     MenuBarExtra(name, systemImage: gate.decision.allowsAll ? "eye" : "eye.slash") {
       Text(name)
-      Text(gate.decision.stateInWords)
+      Text(gate.decision.stateInWords(exclusionsInvalid: gate.exclusionsInvalid))
       Divider()
       Toggle("Pause capture", isOn: $gate.paused)
       Divider()
@@ -24,9 +24,13 @@ struct MenuBarApp: App {
 }
 
 extension CaptureDecision {
-  /// The capture state as one sentence for the menu.
-  var stateInWords: String {
+  /// The capture state as one sentence for the menu. A fault while the saved exclusions are not
+  /// valid is put down to them.
+  func stateInWords(exclusionsInvalid: Bool) -> String {
     if shared == .userPaused { return "Paused." }
+    if shared == .captureFault, exclusionsInvalid {
+      return "Stopped because the saved list of excluded apps is not valid."
+    }
     if let shared { return "Stopped because \(Self.words(for: shared))." }
     return allowsAll ? "All inputs allowed." : "Some inputs allowed."
   }
