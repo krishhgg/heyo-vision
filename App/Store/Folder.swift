@@ -1,5 +1,7 @@
 import Foundation
 
+let newline = UInt8(ascii: "\n")
+
 /// A folder the store holds open. Each operation names one entry directly inside it and never
 /// follows a symlink, so the store reaches only folders it opened itself. The descriptor closes
 /// when the value is released.
@@ -61,6 +63,54 @@ final class Folder {
     }
     guard errno == 0 else { throw failure("") }
     return names
+  }
+
+  /// Opens the plain file `name`. A symlink, a folder or a special file is refused, and opening a
+  /// special file never blocks.
+  func file(_ name: String, _ flags: Int32) throws -> FileHandle {
+    let opened = openat(descriptor, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+    guard opened >= 0 else { throw failure(name) }
+    let handle = FileHandle(fileDescriptor: opened, closeOnDealloc: true)
+    var status = stat()
+    guard fstat(opened, &status) == 0 else { throw failure(name) }
+    guard status.st_mode & S_IFMT == S_IFREG else {
+      throw StoreError.unsupportedEntry(subpath(name))
+    }
+    return handle
+  }
+
+  func read(_ name: String) throws -> Data {
+    try file(name, O_RDONLY).readToEnd() ?? Data()
+  }
+
+  /// Creates the file `name` at 0600. It must not exist yet.
+  func create(_ name: String, contents: Data) throws {
+    try file(name, O_WRONLY | O_CREAT | O_EXCL).write(contentsOf: contents)
+  }
+
+  /// Appends `line` to the file `name` in one write. If the file ends in a torn line, a newline
+  /// goes first, so the new line starts on its own and the torn bytes stay as they are. Returns
+  /// true when it added that newline.
+  func append(_ line: Data, to name: String) throws -> Bool {
+    let handle = try file(name, O_RDWR | O_APPEND | O_CREAT)
+    let size = try handle.seekToEnd()
+    var bytes = line
+    if size > 0 {
+      try handle.seek(toOffset: size - 1)
+      if try handle.read(upToCount: 1) != Data([newline]) { bytes.insert(newline, at: 0) }
+    }
+    try handle.write(contentsOf: bytes)
+    return bytes.count > line.count
+  }
+
+  /// Renames the entry `name` to `newName` in `target`. With `replacing` unset, an existing
+  /// entry of that name makes it fail.
+  func move(_ name: String, to target: Folder, as newName: String, replacing: Bool) throws {
+    let moved =
+      replacing
+      ? renameat(descriptor, name, target.descriptor, newName)
+      : renameatx_np(descriptor, name, target.descriptor, newName, UInt32(RENAME_EXCL))
+    guard moved == 0 else { throw failure(name) }
   }
 
   /// Removes the entry `name` and everything in it. A symlink is removed and never followed.

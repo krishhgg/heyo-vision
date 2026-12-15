@@ -7,9 +7,10 @@ import Foundation
 /// The store holds the root open and locked for its whole life, so a second store on the same
 /// root, in this process or another, fails to open until the first is released. Each open marks
 /// the root excluded from Time Machine, refuses a symlink or a special file anywhere under it,
-/// and sets every folder to 0700 and every file to 0600. Every method runs on the actor without
-/// suspending, so two calls from different tasks run one after the other and disk work stays off
-/// the main actor.
+/// and sets every folder to 0700 and every file to 0600. The logs and counts are read and
+/// written inside folders the store opened itself, never through a symlink. Every method runs on
+/// the actor without suspending, so two calls from different tasks run one after the other and
+/// disk work stays off the main actor.
 public actor DiskStore {
   public nonisolated let root: URL
   let boundary: DayBoundary
@@ -145,16 +146,6 @@ public actor DiskStore {
     try handle.write(contentsOf: contents)
   }
 
-  /// Writes a whole file into the staging folder and renames it over `url`, so a reader finds the
-  /// old file or the new one and never part of either.
-  func replaceFile(_ url: URL, contents: Data) throws {
-    let staged = staging.appending(path: UUID().uuidString)
-    try makeFile(staged, contents: contents)
-    guard rename(staged.path, url.path) == 0 else {
-      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-    }
-  }
-
   func readFile(_ url: URL) throws -> Data {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
@@ -176,7 +167,7 @@ public enum UnreadCause: Hashable, Sendable {
   case olderSchema
   /// It holds a record of another kind.
   case otherKind
-  /// It is torn or does not parse, for example because the app was killed while writing it.
+  /// It is torn, blank or does not parse, for example because the app was killed while writing.
   case damaged
 }
 

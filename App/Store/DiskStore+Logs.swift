@@ -1,31 +1,61 @@
 import Core
 import Foundation
 
-private let newline = UInt8(ascii: "\n")
-
-/// One day's counts as saved in `counts.json`.
+/// One day's `counts.json`. Capture seconds are in no log, so this file is their only copy. The
+/// tallies are a cache of what the day's logs hold.
 struct SavedCounts: Codable {
   var schema = VersionStamp.currentSchema
-  var counts: DailyCounts
-  /// The bytes of each kind's log for the day that `counts` already includes.
-  var counted: [String: Int] = [:]
+  var captureSeconds: [CaptureStream: Double] = [:]
+  var logs: [String: Tally] = [:]
+
+  init() {}
+
+  init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    schema = try container.decode(Int.self, forKey: .schema)
+    captureSeconds = try container.decode([CaptureStream: Double].self, forKey: .captureSeconds)
+    // Tallies that do not parse are counted again from the logs, so they lose nothing.
+    logs = (try? container.decode([String: Tally].self, forKey: .logs)) ?? [:]
+  }
 }
 
-/// The two fields a counts file or a log line is checked by before it is used. Neither builds a
-/// record. `RecordCoding` stays the only way to read one.
+/// How many lines of one kind's log read back as records, and the log's size and modification
+/// time in nanoseconds when they were counted.
+struct Tally: Codable, Equatable {
+  var records: Int
+  var bytes: Int64
+  var modified: Int64
+
+  init(records: Int, of status: stat) {
+    self.records = records
+    bytes = Int64(status.st_size)
+    let time = status.st_mtimespec
+    modified = Int64(time.tv_sec) * 1_000_000_000 + Int64(time.tv_nsec)
+  }
+}
+
 private struct SchemaHeader: Decodable {
   let schema: Int
 }
 
-private struct LineHeader: Decodable {
-  let kind: String
-  let version: SchemaHeader
+/// A day's counts as loaded, or why the store cannot use them.
+enum DayCounts {
+  case usable(SavedCounts, changed: Bool)
+  case unusable(UnreadCause)
+}
+
+/// The lines of a log. A blank line inside the log is a line, and the end of the last line is not.
+func lines(_ data: Data) -> [Data] {
+  var lines = data.split(separator: newline, omittingEmptySubsequences: false)
+  if lines.last?.isEmpty == true { lines.removeLast() }
+  return lines
 }
 
 extension DiskStore {
-  /// Appends a record as one line of JSON to its kind's log for the local day of its wall-clock
-  /// time, then adds it to that day's counts. A record of a type the store was not opened with,
-  /// or whose version stamp carries another schema, is refused before anything is written.
+  /// Appends a record as one line of JSON to its kind's log in the folder of the local day of its
+  /// wall-clock time, then adds it to that day's counts. A record of a type the store was not
+  /// opened with, or whose version stamp carries another schema, is refused before anything is
+  /// written.
   public func append<Payload: RecordPayload>(_ record: Record<Payload>) throws {
     let kind = try registered(Payload.self)
     guard record.version.schema == VersionStamp.currentSchema else {
@@ -34,15 +64,17 @@ extension DiskStore {
     var line = try RecordCoding.encode(record)
     guard kinds[kind]?.isReadable(line) == true else { throw StoreError.unreadableRecord(kind) }
     line.append(newline)
-    let day = boundary.day(containing: record.time.date)
-    let loaded = try counts(on: day)
-    let end = try appendLine(
-      line, to: try dayFolder(day, create: true).appending(path: kind + ".jsonl"))
-    // A newer build wrote this day's counts, so they stay as they are.
-    guard var saved = loaded else { return }
-    saved.counts = [day: saved.counts].adding(record, boundary: boundary)[day] ?? saved.counts
-    saved.counted[kind] = end
-    try save(saved, on: day)
+    let folder = try layout("logs").folder(dayName(record.time.date), create: true)
+    let loaded = try loadCounts(in: folder)
+    let tornEnd = try folder.append(line, to: kind + ".jsonl")
+    // Counts that a newer build wrote, or that are damaged, stay as they are.
+    guard case .usable(var saved, _) = loaded else { return }
+    if !tornEnd, let before = saved.logs[kind], let after = try folder.status(of: kind + ".jsonl") {
+      saved.logs[kind] = Tally(records: before.records + 1, of: after)
+    } else {
+      saved.logs[kind] = try tally(kind, in: folder)
+    }
+    try save(saved, in: folder)
   }
 
   /// Reads every record of one kind, oldest day first. A line that cannot be read is skipped,
@@ -50,12 +82,13 @@ extension DiskStore {
   public func records<Payload: RecordPayload>(
     _ type: Payload.Type
   ) throws -> StoreRead<[Record<Payload>]> {
-    let kind = try registered(type)
+    let file = try registered(type) + ".jsonl"
     var read = StoreRead<[Record<Payload>]>(value: [])
-    for day in try days() {
-      let log = try dayFolder(day).appending(path: kind + ".jsonl")
-      guard files.fileExists(atPath: log.path) else { continue }
-      for line in try readFile(log).split(separator: newline) {
+    let logs = try layout("logs")
+    for (_, name) in try days(in: logs) {
+      let folder = try logs.folder(name)
+      guard try folder.status(of: file) != nil else { continue }
+      for line in lines(try folder.read(file)) {
         do {
           read.value.append(try RecordCoding.decode(type, from: line))
         } catch RecordReadError.newerSchema {
@@ -72,115 +105,121 @@ extension DiskStore {
     return read
   }
 
-  /// Adds a stretch of capture on one stream to the counts of each day it covers.
+  /// Adds a stretch of capture on one stream to the counts of each day it covers. A day whose
+  /// counts a newer build wrote, or whose counts are damaged, keeps its file as it is, so that
+  /// day's part of the stretch is not saved.
   public func addCapture(_ stream: CaptureStream, from start: Date, until end: Date) throws {
-    let covered = [Day: DailyCounts]()
-      .adding(capture: stream, from: start, until: end, boundary: boundary).keys
-    for day in covered {
-      guard var saved = try counts(on: day) else { continue }
-      saved.counts =
-        [day: saved.counts]
-        .adding(capture: stream, from: start, until: end, boundary: boundary)[day] ?? saved.counts
-      try save(saved, on: day)
+    let parts = [Day: DailyCounts]()
+      .adding(capture: stream, from: start, until: end, boundary: boundary)
+    for part in parts.values {
+      let folder = try layout("logs").folder(Self.name(of: part.day), create: true)
+      guard case .usable(var saved, _) = try loadCounts(in: folder) else { continue }
+      saved.captureSeconds[stream, default: 0] += part.captureSeconds[stream] ?? 0
+      try save(saved, in: folder)
     }
   }
 
-  /// The counts of every day that has a log or a counts file, brought up to date with the logs.
-  /// A day whose counts a newer build wrote is skipped and counted as unread.
+  /// The counts of every day that has a folder in the logs. Each day's record counts equal the
+  /// records `records(_:)` returns from that day's folder. A day whose counts cannot be used is
+  /// left out and counted as unread by cause.
   public func dailyCounts() throws -> StoreRead<[Day: DailyCounts]> {
     var read = StoreRead<[Day: DailyCounts]>(value: [:])
-    for day in try days() {
-      if let saved = try counts(on: day) {
-        read.value[day] = saved.counts
-      } else {
-        read.unread[.newerSchema, default: 0] += 1
+    let logs = try layout("logs")
+    for (day, name) in try days(in: logs) {
+      let folder = try logs.folder(name)
+      switch try loadCounts(in: folder) {
+      case .usable(let saved, let changed):
+        if changed { try save(saved, in: folder) }
+        var counts = DailyCounts(day: day)
+        counts.captureSeconds = saved.captureSeconds
+        counts.records = saved.logs.compactMapValues { $0.records > 0 ? $0.records : nil }
+        read.value[day] = counts
+      case .unusable(let cause):
+        read.unread[cause, default: 0] += 1
       }
     }
     return read
   }
 
-  /// Loads a day's counts, then counts the log lines past the bytes they include. Those lines
-  /// belong to an append that stopped before it saved the counts. A counts file that does not
-  /// parse is rebuilt from the logs and loses its capture seconds. Returns nil when a newer build
-  /// wrote the counts.
-  func counts(on day: Day) throws -> SavedCounts? {
-    let folder = try dayFolder(day)
-    let current = VersionStamp.currentSchema
-    var saved = SavedCounts(counts: DailyCounts(day: day))
-    let file = folder.appending(path: "counts.json")
-    if files.fileExists(atPath: file.path) {
-      let data = try readFile(file)
-      let schema = try? JSONDecoder().decode(SchemaHeader.self, from: data).schema
-      if let schema, schema > current { return nil }
-      if schema == current, let parsed = try? JSONDecoder().decode(SavedCounts.self, from: data) {
-        saved = parsed
+  /// Loads a day's counts and checks each tally against its log. A tally whose log is missing,
+  /// has another size or modification time, or whose count is negative, is counted again from
+  /// the log, and tallies of kinds the store was not opened with are dropped. A counts file that
+  /// does not parse, or holds capture seconds that are negative or not finite, is damaged.
+  func loadCounts(in folder: Folder) throws -> DayCounts {
+    var saved = SavedCounts()
+    if try folder.status(of: "counts.json") != nil {
+      let data = try folder.read("counts.json")
+      let current = VersionStamp.currentSchema
+      guard let schema = try? JSONDecoder().decode(SchemaHeader.self, from: data).schema else {
+        return .unusable(.damaged)
       }
+      guard schema <= current else { return .unusable(.newerSchema) }
+      guard schema == current else { return .unusable(.olderSchema) }
+      guard let parsed = try? JSONDecoder().decode(SavedCounts.self, from: data),
+        parsed.captureSeconds.values.allSatisfy({ $0.isFinite && $0 >= 0 })
+      else { return .unusable(.damaged) }
+      saved = parsed
     }
-    guard files.fileExists(atPath: folder.path) else { return saved }
-    for name in try files.contentsOfDirectory(atPath: folder.path) where name.hasSuffix(".jsonl") {
-      let kind = String(name.dropLast(".jsonl".count))
-      let handle = try FileHandle(forReadingFrom: folder.appending(path: name))
-      defer { try? handle.close() }
-      let start = saved.counted[kind] ?? 0
-      try handle.seek(toOffset: UInt64(start))
-      let tail = try handle.readToEnd() ?? Data()
-      guard !tail.isEmpty else { continue }
-      let complete = tail.split(separator: newline).filter { line in
-        let header = try? JSONDecoder().decode(LineHeader.self, from: line)
-        return header?.kind == kind && header?.version.schema == current
-      }
-      if !complete.isEmpty {
-        saved.counts.records[kind, default: 0] += complete.count
-      }
-      saved.counted[kind] = start + tail.count
+    var changed = false
+    for kind in saved.logs.keys where kinds[kind] == nil {
+      saved.logs[kind] = nil
+      changed = true
     }
-    return saved
+    for kind in kinds.keys {
+      let found = try folder.status(of: kind + ".jsonl")
+      let cached = saved.logs[kind]
+      if let found, let cached, cached.records >= 0,
+        Tally(records: cached.records, of: found) == cached
+      {
+        continue
+      }
+      if found == nil && cached == nil { continue }
+      saved.logs[kind] = try tally(kind, in: folder)
+      changed = true
+    }
+    return .usable(saved, changed: changed)
   }
 
-  func save(_ saved: SavedCounts, on day: Day) throws {
+  /// Counts the lines of a kind's log in one day's folder that read back as records of that kind.
+  func tally(_ kind: String, in folder: Folder) throws -> Tally? {
+    let file = kind + ".jsonl"
+    guard let status = try folder.status(of: file), let check = kinds[kind] else { return nil }
+    return Tally(records: lines(try folder.read(file)).filter(check.isReadable).count, of: status)
+  }
+
+  /// Writes the counts whole into the staging folder and renames them over the day's
+  /// `counts.json`, so a reader finds the old counts or the new ones.
+  func save(_ saved: SavedCounts, in folder: Folder) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    let file = try dayFolder(day, create: true).appending(path: "counts.json")
-    try replaceFile(file, contents: try encoder.encode(saved))
+    let staging = try layout("staging")
+    let name = UUID().uuidString
+    try staging.create(name, contents: try encoder.encode(saved))
+    do {
+      try staging.move(name, to: folder, as: "counts.json", replacing: true)
+    } catch {
+      try? staging.remove(name)
+      throw error
+    }
   }
 
-  /// Appends one line in a single write and returns the file's new size. If the file ends in a
-  /// torn line, the new line starts on a line of its own and the torn bytes stay as they are.
-  func appendLine(_ line: Data, to url: URL) throws -> Int {
-    if !files.fileExists(atPath: url.path) {
-      try makeFile(url, contents: Data())
-    }
-    let handle = try FileHandle(forUpdating: url)
-    defer { try? handle.close() }
-    var bytes = line
-    let size = try handle.seekToEnd()
-    if size > 0 {
-      try handle.seek(toOffset: size - 1)
-      if try handle.read(upToCount: 1) != Data([newline]) {
-        bytes.insert(newline, at: 0)
-      }
-    }
-    try handle.write(contentsOf: bytes)
-    return Int(size) + bytes.count
+  /// The name of the folder for the local day that holds `date`, such as `2026-12-15`.
+  func dayName(_ date: Date) -> String {
+    Self.name(of: boundary.day(containing: date))
   }
 
-  /// A day's folder in the logs, named like `2026-12-15`.
-  func dayFolder(_ day: Day, create: Bool = false) throws -> URL {
-    let name = String(format: "%04ld-%02ld-%02ld", day.year, day.month, day.day)
-    let folder = logs.appending(path: name, directoryHint: .isDirectory)
-    if create {
-      try makeFolder(folder)
-    }
-    return folder
+  static func name(of day: Day) -> String {
+    String(format: "%04ld-%02ld-%02ld", day.year, day.month, day.day)
   }
 
-  /// Every day that has a folder in the logs, oldest first.
-  func days() throws -> [Day] {
-    try files.contentsOfDirectory(atPath: logs.path).sorted().compactMap { name in
+  /// The day folders in the logs, oldest first. A folder's name is the day its records and
+  /// counts belong to.
+  func days(in logs: Folder) throws -> [(day: Day, name: String)] {
+    try logs.names().sorted().compactMap { name in
       let parts = name.split(separator: "-").compactMap { Int($0) }
       guard parts.count == 3 else { return nil }
       let day = Day(year: parts[0], month: parts[1], day: parts[2])
-      return try dayFolder(day).lastPathComponent == name ? day : nil
+      return Self.name(of: day) == name ? (day, name) : nil
     }
   }
 }
