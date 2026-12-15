@@ -186,21 +186,22 @@ private final class Load: Sendable {
 final class ProbeLog: Sendable {
   private let file: Int32
 
-  /// Opens the regular file at `path`, which must not be a symlink. When an earlier writer quit
-  /// in the middle of a line, that line gets ` torn` and a newline, so that the summary counts it
-  /// as unreadable and this writer starts on a fresh line.
+  /// Opens the regular file at `path`, which must not be a symlink and must have no other link,
+  /// so that a hard link to a file elsewhere is never written. When an earlier writer quit in the
+  /// middle of a line, that line gets a space, `ProbeLine.repair` and a newline, so that the
+  /// summary counts it as unreadable and this writer starts on a fresh line.
   init?(path: String) {
     file = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard file >= 0 else { return nil }
     var info = stat()
     var last = UInt8(ascii: "\n")
-    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
       close(file)
       return nil
     }
     if info.st_size > 0, pread(file, &last, 1, info.st_size - 1) != 1 || last != UInt8(ascii: "\n")
     {
-      write(line: " torn\n")
+      write(line: " \(ProbeLine.repair)\n")
     }
   }
 

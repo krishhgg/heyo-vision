@@ -55,10 +55,12 @@ public enum LaunchMode: Equatable, Sendable {
       else { return nil }
       self = .probe(log: log, watchOnly: options.has("--watch-only"))
     case "--mark":
-      // A name is one word, so that it cannot break a log line.
+      // A name is one word, so that it cannot break a log line, and not the repair word, which
+      // marks a line as unfinished.
       guard
         let options = Options(arguments, values: ["--mark", "--name"], flags: ["--confirmed"]),
         let log = options["--mark"], let name = options["--name"], !name.isEmpty,
+        name != ProbeLine.repair,
         name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
       else { return nil }
       self = .mark(log: log, name: name, confirmed: options.has("--confirmed"))

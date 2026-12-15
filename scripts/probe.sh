@@ -38,8 +38,10 @@ lockf -s -t 0 9 || { echo "a verify or probe run holds the lock" >&2; exit 2; }
 PROBE=$ROOT/.local/probe
 mkdir -p "$PROBE" || { echo "cannot make $PROBE" >&2; exit 2; }
 [ "$(cd -P "$PROBE" && pwd)" = "$PROBE" ] || { echo "$PROBE leads elsewhere" >&2; exit 2; }
-LOG="$PROBE/$(date +%Y%m%d-%H%M%S).log"
-(umask 077 && : >"$LOG") || { echo "cannot make $LOG" >&2; exit 2; }
+# mktemp makes a new file with a name nothing has, so it never truncates an entry that exists,
+# such as a hard link to a file elsewhere.
+LOG=$(mktemp "$PROBE/$(date +%Y%m%d-%H%M%S)-XXXXXX") ||
+  { echo "cannot make a log in $PROBE" >&2; exit 2; }
 PID=
 LAUNCH=
 
@@ -60,9 +62,12 @@ find_pid() {
 }
 
 # Starts a probe with the extra arguments in $@ and waits up to 10 minutes for its watch phase.
+# The pid of a probe that quit is cleared first, so that an interrupt before the new pid is known
+# finds the new probe by its command line.
 start_probe() {
   local args=(--probe "$LOG" "$@") watching
   watching=$(grep -c ' phase watch$' "$LOG" || true)
+  PID=
   LAUNCH="$EXEC ${args[*]}"
   open -n -g "$APP" --args "${args[@]}" 9>&- || { LAUNCH=; echo "open failed" >&2; exit 2; }
   PID=$(find_pid "$LAUNCH") || exit 2

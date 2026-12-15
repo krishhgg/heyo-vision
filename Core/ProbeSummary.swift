@@ -2,10 +2,12 @@ import Foundation
 
 /// Summarizes a probe log. Each line holds the uptime and continuous clocks in nanoseconds, then a
 /// kind and its fields, as the probe mode writes them. The uptime clock stops while the Mac
-/// sleeps, and the continuous clock does not. Only lines that end in a newline count. The summary
-/// orders them by the continuous clock before it reads them, because two processes append to the
-/// log and one can take its time before the other but write after it. Lines with equal continuous
-/// times keep their order in the file.
+/// sleeps, and the continuous clock does not. Only lines that end in a newline, do not end in
+/// `ProbeLine.repair` and have clocks in `ProbeLine.clocks` count. The summary splits them at each
+/// `start` line, because a new process may run in a new boot whose clocks begin again. It then
+/// orders each part by the continuous clock before it reads it, because two processes append to
+/// the log and one can take its time before the other but write after it. Lines with equal
+/// continuous times keep their order in the file.
 public struct ProbeSummary: Sendable {
   public struct Ticks: Equatable, Sendable {
     public var count = 0
@@ -48,8 +50,11 @@ public struct ProbeSummary: Sendable {
     /// The first status that differs from the one read before the mark, timed from the mark. A
     /// window opened before any status of this process was read records none.
     public var statusChange: [Permission: StatusChange] = [:]
-    /// How many times this process read the statuses after the mark.
+    /// How many times this process read the statuses after the confirmation, or after the mark
+    /// without one.
     public var statusReads = 0
+    /// How many times this process read the statuses between the mark and the confirmation.
+    public var statusReadsBeforeConfirmation = 0
     fileprivate var statesAtMark: [Permission: PermissionState] = [:]
     /// The probe process the window belongs to. A later process's reads do not count in it.
     fileprivate var process = 0
@@ -75,13 +80,24 @@ public struct ProbeSummary: Sendable {
     if let tail = lines.popLast(), !tail.isEmpty { unreadable += 1 }
     for (index, line) in lines.enumerated() where !line.isEmpty {
       let parts = line.split(separator: " ").map(String.init)
-      guard parts.count >= 3, let uptime = Int64(parts[0]), let continuous = Int64(parts[1]) else {
+      // A line that ends in the repair word was left unfinished, whatever it now reads as.
+      guard parts.count >= 3, parts.last != ProbeLine.repair, let uptime = Int64(parts[0]),
+        let continuous = Int64(parts[1]), ProbeLine.clocks.contains(uptime),
+        ProbeLine.clocks.contains(continuous)
+      else {
         unreadable += 1
         continue
       }
       records.append((uptime, continuous, Array(parts.dropFirst(2)), index))
     }
-    records.sort { ($0.continuous, $0.index) < ($1.continuous, $1.index) }
+    var processes: [[(uptime: Int64, continuous: Int64, fields: [String], index: Int)]] = [[]]
+    for record in records {
+      if record.fields[0] == "start" { processes.append([]) }
+      processes[processes.count - 1].append(record)
+    }
+    records = processes.flatMap {
+      $0.sorted { ($0.continuous, $0.index) < ($1.continuous, $1.index) }
+    }
     let origin = records.first?.continuous ?? 0
     var phase = ""
     var process = 0
@@ -187,8 +203,10 @@ public struct ProbeSummary: Sendable {
     if let worst = sorted.last {
       // An even count has two middle reads, and the median lies halfway between them.
       let middle = sorted.count / 2
+      // The sum is taken in 128 bits, so two long reads cannot overflow it.
       let median =
-        sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+        sorted.count.isMultiple(of: 2)
+        ? Int64((Int128(sorted[middle - 1]) + Int128(sorted[middle])) / 2) : sorted[middle]
       out.append(
         "session reads on the main actor: \(sorted.count), median "
           + "\(Self.milliseconds(median)), worst \(Self.milliseconds(worst))")
@@ -236,25 +254,30 @@ public struct ProbeSummary: Sendable {
 }
 
 extension ProbeSummary.Window {
-  /// Moves what arrived so far to the counts before the confirmation, which came `nanoseconds`
-  /// after the mark.
+  /// Moves what arrived so far, and the status reads so far, to the counts before the
+  /// confirmation, which came `nanoseconds` after the mark.
   fileprivate mutating func confirm(after nanoseconds: Int64) {
     confirmed = nanoseconds
     deliveriesBeforeConfirmation = deliveries
     failuresBeforeConfirmation = failures
+    statusReadsBeforeConfirmation = statusReads
     deliveries = [:]
     failures = [:]
     lastDelivery = [:]
+    statusReads = 0
   }
 
-  /// A status that was not read before the mark, or not read after it, is reported as such, not
-  /// as unchanged.
+  /// A status that was not read before the mark, or not read after the confirmation or after the
+  /// mark without one, is reported as such, not as unchanged.
   fileprivate func status(of permission: Permission) -> String {
     if let change = statusChange[permission] {
       return "status reads \(change.state.rawValue) after \(ProbeSummary.seconds(change.after))"
     }
     if statesAtMark[permission] == nil { return "status not read before the mark" }
-    return statusReads == 0 ? "status not read after the mark" : "status unchanged"
+    guard statusReads > 0 else {
+      return "status not read after the \(confirmed == nil ? "mark" : "confirmation")"
+    }
+    return "status unchanged"
   }
 }
 
@@ -277,6 +300,14 @@ extension ProbeSummary.Spans {
 /// The lines the probe mode writes. Each holds the uptime and continuous clocks in nanoseconds,
 /// then its text, and ends in a newline.
 public enum ProbeLine {
+  /// The word that ends a line an earlier writer left without a newline. No other line ends in
+  /// it, so a mark may not take it as a name.
+  public static let repair = "torn"
+
+  /// The clock times a line may hold, from zero to about 146 years in nanoseconds, so that one
+  /// time minus another cannot overflow.
+  public static let clocks: Range<Int64> = 0..<(1 << 62)
+
   public static func line(uptime: Int64, continuous: Int64, _ text: String) -> String {
     "\(uptime) \(continuous) \(text)\n"
   }

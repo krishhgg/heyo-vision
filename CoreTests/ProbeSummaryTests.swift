@@ -237,6 +237,48 @@ struct ProbeSummaryTests {
     #expect(texts.filter { $0.hasPrefix("console key") }.count == 2)
   }
 
+  /// The reviewer logged a granted tick, a revocation mark, a granted tick, the confirmation, a
+  /// restart and a denied tick, and the revocation's status read as unchanged.
+  @Test(arguments: [false, true])
+  func aStatusNotReadAfterTheConfirmationIsNotUnchanged(newWatch: Bool) {
+    var log = SyntheticLog()
+    log.add("start full")
+    log.add("phase watch")
+    log.add("tick \(granted) 0 1")
+    log.add("mark revoke-camera", after: 100)
+    log.add("tick \(granted) 0 1", after: 100)
+    log.add("confirm revoke-camera", after: 100)
+    log.add("start watch", after: 5000)
+    if newWatch { log.add("phase watch") }
+    log.add("tick denied granted granted granted 0 1", after: 100)
+
+    let summary = log.summary
+    #expect(summary.windows[1].statusReadsBeforeConfirmation == 1)
+    #expect(summary.windows[1].statusReads == 0)
+    #expect(
+      summary.lines.contains(
+        "  camera: 0 deliveries, 0 failures, status not read after the confirmation, "
+          + "0 deliveries and 0 failures before the confirmation"))
+  }
+
+  @Test func aStatusReadAfterTheConfirmationCanBeUnchanged() {
+    var log = SyntheticLog()
+    log.add("start full")
+    log.add("phase watch")
+    log.add("tick \(granted) 0 1")
+    log.add("mark revoke-camera", after: 100)
+    log.add("confirm revoke-camera", after: 100)
+    log.add("tick \(granted) 0 1", after: 100)
+
+    let summary = log.summary
+    #expect(summary.windows[1].statusReadsBeforeConfirmation == 0)
+    #expect(summary.windows[1].statusReads == 1)
+    #expect(
+      summary.lines.contains(
+        "  camera: 0 deliveries, 0 failures, status unchanged, "
+          + "0 deliveries and 0 failures before the confirmation"))
+  }
+
   /// The reviewer's unterminated `2 2 span 1234` counted as a sample with no unreadable line.
   @Test func onlyLinesEndingInANewlineCount() {
     let unterminated = ProbeSummary(log: "1 1 phase clockIdle\n2 2 span 1234")
@@ -246,6 +288,57 @@ struct ProbeSummaryTests {
     #expect(repaired.spans["clockIdle"] == nil)
     #expect(repaired.unreadable == 1)
     #expect(repaired.timeline.map(\.text) == ["phase clockIdle", "start watch"])
+  }
+
+  /// The reviewer appended a mark after an unfinished `2 2 failure accessibility
+  /// permissionMissing`, and the repaired line counted as a failure with no unreadable line.
+  @Test func aRepairedLineIsUnreadableWhateverItReadsAs() {
+    let summary = ProbeSummary(
+      log: """
+        1 1 start watch
+        1 1 phase watch
+        2 2 failure accessibility permissionMissing torn
+        3 3 mark lock
+
+        """)
+    #expect(summary.windows.map(\.failures) == [[:], [:]])
+    #expect(summary.unreadable == 1)
+  }
+
+  /// The reviewer logged start, watch, a revocation and its confirmation at continuous times 10
+  /// to 13, then the start, watch and camera delivery of a new boot at 1, 2 and 14. The delivery
+  /// entered the revocation's window.
+  @Test func aNewBootCountsAfterItsStartLine() {
+    let summary = ProbeSummary(
+      log: """
+        10 10 start full
+        11 11 phase watch
+        12 12 mark revoke-camera
+        13 13 confirm revoke-camera
+        1 1 start watch
+        2 2 phase watch
+        14 14 deliver camera
+
+        """)
+    #expect(summary.windows.map(\.mark) == ["watch", "revoke-camera", "watch"])
+    #expect(summary.windows.map(\.deliveries) == [[:], [:], [.camera: 1]])
+  }
+
+  /// Two reads of 4,611,686,018,427,387,904 ns stopped the summary with an overflow.
+  @Test func theMedianOfTwoLongReadsDoesNotOverflow() {
+    let read = Int64(1) << 62
+    let summary = ProbeSummary(log: "1 1 phase sessionReads\n2 2 read \(read)\n3 3 read \(read)\n")
+    let time = ProbeSummary.milliseconds(read)
+    #expect(
+      summary.lines.contains("session reads on the main actor: 2, median \(time), worst \(time)"))
+  }
+
+  /// Clocks this far apart stopped the summary with an overflow when it subtracted them.
+  @Test func clocksOutsideTheirRangeAreUnreadable() {
+    let summary = ProbeSummary(
+      log: "\(Int64.min) \(Int64.min) start full\n\(Int64.max) \(Int64.max) end\n-1 0 end\n")
+    #expect(summary.unreadable == 3)
+    #expect(summary.timeline.isEmpty)
   }
 
   @Test func anAbsentLockKeyIsNotAFalseOne() {
@@ -337,7 +430,7 @@ struct ProbeLaunchModeTests {
   @Test(arguments: [
     ["--probe"], ["--probe", "/p.log", "--watch-only", "--watch-only"], ["--mark", "/p.log"],
     ["--mark", "/p.log", "--name", ""], ["--mark", "/p.log", "--name", "two words"],
-    ["--mark", "/p.log", "--name", "café"],
+    ["--mark", "/p.log", "--name", "café"], ["--mark", "/p.log", "--name", "torn"],
     ["--mark", "/p.log", "--name", "lock", "--confirmed", "--confirmed"], ["--summarize"],
     ["--summarize", "/p.log", "--x"],
   ])
