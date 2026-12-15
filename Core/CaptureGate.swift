@@ -129,7 +129,8 @@ public struct FocusedElement: Equatable, Sendable {
   /// string. Each string, and the owner, must be a well-formed name. A part that is anything else
   /// is left out, and the element is incomplete, which stops capture as a fault unless the other
   /// parts show a secure text field or an excluded owner. A read that says Accessibility access
-  /// is missing leaves its part out in the same way, and the stop is then a missing permission.
+  /// is missing leaves its part out in the same way, and the stop is then a missing permission
+  /// unless a stop earlier in the gate's order holds.
   public static func reading(role: AttributeRead, subrole: AttributeRead, owner: String?)
     -> Reading<FocusedElement?>
   {
