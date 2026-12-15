@@ -13,7 +13,7 @@ public struct ExclusionList: Equatable, Sendable {
     "com.apple.Passwords",
     "com.apple.keychainaccess",
     "com.apple.notificationcenterui",
-    "com.apple.loginwindow",  // Frontmost while the screen is locked
+    "com.apple.loginwindow",  // Draws the lock screen
     "com.1password.1password",  // 1Password 8
     "com.agilebits.onepassword7",  // 1Password 7
     "com.agilebits.onepassword4",  // 1Password 4

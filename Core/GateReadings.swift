@@ -96,7 +96,8 @@ public struct LiveConditions: Equatable, Sendable {
 }
 
 /// Marks one focus read, so that its result can be checked against what happened while it ran.
-/// Only `GateReadings` makes one.
+/// Only `GateReadings` makes one, and it counts only in the value that made it. The newest read
+/// started is not always the one that sampled last, so focus reads must not overlap.
 public struct FocusTicket: Equatable, Sendable {
   let serial: Int
   let epoch: Int
@@ -105,7 +106,8 @@ public struct FocusTicket: Equatable, Sendable {
 }
 
 /// Marks one poll of the permissions, so that its result can be checked against what happened
-/// while it ran. Only `GateReadings` makes one.
+/// while it ran. Only `GateReadings` makes one, and it counts only in the value that made it.
+/// Polls must not overlap, for the same reason as focus reads.
 public struct PermissionTicket: Equatable, Sendable {
   let serial: Int
   let epoch: Int

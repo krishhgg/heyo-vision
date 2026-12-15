@@ -691,8 +691,8 @@ struct GateReadingsTests {
     readings.expect(.secureInput, live { $0.secureInput = true }, at: ms(3))
   }
 
-  // The login window is frontmost while the screen is locked. The frontmost app is read at every
-  // decision, so the first decision after the login window comes up stops.
+  // The login window draws the lock screen. The frontmost app is read at every decision, so the
+  // first decision while the login window is frontmost stops.
   @Test func theLoginWindowStopsEveryStream() {
     #expect(ExclusionList().excludes("com.apple.loginwindow"))
     var readings = ready()
