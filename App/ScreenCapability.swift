@@ -5,8 +5,9 @@ import ScreenCaptureKit
 
 /// Screen capture. A delivery is a complete frame of the built-in display, or of the main display
 /// on a Mac without one, through a filter that includes only the running apps that
-/// `ExclusionList` admits, never this app. The filter is built once from the apps running when
-/// the test starts. The frame is dropped as it arrives.
+/// `ExclusionList` admits, never this app. The test builds its filter once from a snapshot of
+/// running apps, so apps launched after that snapshot are absent from its frames. The frame is
+/// dropped as it arrives.
 struct ScreenCapability: Capability {
   let permission = Permission.screenRecording
   var exclusions = ExclusionList()
