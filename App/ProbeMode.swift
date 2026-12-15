@@ -186,9 +186,9 @@ private final class Load: Sendable {
 final class ProbeLog: Sendable {
   private let file: Int32
 
-  /// Opens the regular file at `path`, which must not be a symlink and must have no other link,
-  /// so that a hard link to a file elsewhere is never written. When an earlier writer quit in the
-  /// middle of a line, that line gets a space, `ProbeLine.repair` and a newline, so that the
+  /// Opens `path` without following a symlink and requires a regular file with exactly one link
+  /// when it opens it. It does not detect links added afterward. When an earlier writer quit in
+  /// the middle of a line, that line gets a space, `ProbeLine.repair` and a newline, so that the
   /// summary counts it as unreadable and this writer starts on a fresh line.
   init?(path: String) {
     file = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)

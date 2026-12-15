@@ -61,18 +61,28 @@ find_pid() {
   return 2
 }
 
+# Counts the watch phases in the log. Only a line that ends in a newline counts, because a
+# writer that quit can leave an unfinished one, which the next writer repairs.
+watch_count() {
+  local line count=0
+  while IFS= read -r line; do
+    case $line in *' phase watch') count=$((count + 1)) ;; esac
+  done <"$LOG"
+  echo "$count"
+}
+
 # Starts a probe with the extra arguments in $@ and waits up to 10 minutes for its watch phase.
 # The pid of a probe that quit is cleared first, so that an interrupt before the new pid is known
 # finds the new probe by its command line.
 start_probe() {
   local args=(--probe "$LOG" "$@") watching
-  watching=$(grep -c ' phase watch$' "$LOG" || true)
+  watching=$(watch_count)
   PID=
   LAUNCH="$EXEC ${args[*]}"
   open -n -g "$APP" --args "${args[@]}" 9>&- || { LAUNCH=; echo "open failed" >&2; exit 2; }
   PID=$(find_pid "$LAUNCH") || exit 2
   for _ in $(seq 600); do
-    [ "$(grep -c ' phase watch$' "$LOG" || true)" -le "$watching" ] || return 0
+    [ "$(watch_count)" -le "$watching" ] || return 0
     kill -0 "$PID" 2>/dev/null || { echo "the probe quit before its watch phase" >&2; exit 2; }
     sleep 1
   done

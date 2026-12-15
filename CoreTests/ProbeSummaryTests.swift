@@ -322,6 +322,10 @@ struct ProbeSummaryTests {
         """)
     #expect(summary.windows.map(\.mark) == ["watch", "revoke-camera", "watch"])
     #expect(summary.windows.map(\.deliveries) == [[:], [:], [.camera: 1]])
+    // The new boot's clock reads less than the old one's, so its times count from its start.
+    #expect(summary.timeline.map(\.at) == [0, 1, 2, 3, 0, 0, 1])
+    #expect(
+      summary.timeline[4].text == "the continuous clock went back, times count from the next line")
   }
 
   /// Two reads of 4,611,686,018,427,387,904 ns stopped the summary with an overflow.

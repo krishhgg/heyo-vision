@@ -36,7 +36,8 @@ public struct ProbeSummary: Sendable {
   /// only as before the confirmation.
   public struct Window: Equatable, Sendable {
     public var mark: String
-    /// Nanoseconds since the log's first line, on the continuous clock.
+    /// Nanoseconds on the continuous clock since the log's first line, or since the newest
+    /// `start` line whose clock read less than the line before it, as after a reboot.
     public var start: Int64
     /// Nanoseconds from the mark to the person's confirmation, when there was one.
     public var confirmed: Int64?
@@ -67,8 +68,10 @@ public struct ProbeSummary: Sendable {
   /// The cost of each session dictionary read, in nanoseconds, in log order.
   public private(set) var reads: [Int64] = []
   public private(set) var windows: [Window] = []
-  /// Notices, marks, phases, status and session key changes and sleep, as nanoseconds since the
-  /// log's first line on the continuous clock, with a description.
+  /// Notices, marks, phases, status and session key changes and sleep, with a description, as
+  /// nanoseconds on the continuous clock since the log's first line. A `start` line whose clock
+  /// read less than the line before it, as after a reboot, adds an entry that says so, and the
+  /// times after it count from that line.
   public private(set) var timeline: [(at: Int64, text: String)] = []
   public private(set) var unreadable = 0
 
@@ -98,15 +101,22 @@ public struct ProbeSummary: Sendable {
     records = processes.flatMap {
       $0.sorted { ($0.continuous, $0.index) < ($1.continuous, $1.index) }
     }
-    let origin = records.first?.continuous ?? 0
+    var origin = records.first?.continuous ?? 0
+    var before = origin
     var phase = ""
     var process = 0
     var lastTick: (uptime: Int64, continuous: Int64)?
     var states: [Permission: PermissionState] = [:]
     var keys: [String] = ["", ""]
     for (uptime, continuous, parts, _) in records {
-      let at = continuous - origin
       let kind = parts[0]
+      if kind == "start", continuous < before {
+        // The clock of a new boot begins again, so the times after it count from this line.
+        origin = continuous
+        timeline.append((0, "the continuous clock went back, times count from the next line"))
+      }
+      before = continuous
+      let at = continuous - origin
       let fields = Array(parts.dropFirst())
       switch (kind, fields.count) {
       case ("start", 1), ("phase", 1):
@@ -267,8 +277,9 @@ extension ProbeSummary.Window {
     statusReads = 0
   }
 
-  /// A status that was not read before the mark, or not read after the confirmation or after the
-  /// mark without one, is reported as such, not as unchanged.
+  /// Status reads before and after confirmation count separately. The summary reports the first
+  /// observed change, then gives priority to a missing baseline over a missing subsequent read
+  /// when it has no change to report.
   fileprivate func status(of permission: Permission) -> String {
     if let change = statusChange[permission] {
       return "status reads \(change.state.rawValue) after \(ProbeSummary.seconds(change.after))"
