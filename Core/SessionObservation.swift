@@ -34,8 +34,8 @@ public struct SessionObservation: Equatable, Sendable {
     self.screenLocked = screenLocked
   }
 
-  /// A session off the console stops capture whatever its lock field says, and its lock field is
-  /// not read. A session on the console is unlocked only when its lock field is false or absent.
+  /// A session off the console stops capture whatever its lock field says, and the gate ignores
+  /// that field. A session on the console is unlocked only when its lock field is false or absent.
   /// Every other combination is unreadable.
   var state: SessionState {
     switch (onConsole, screenLocked) {

@@ -14,9 +14,17 @@ private let granted: [CaptureStream: StreamAvailability] = [
   .input: .available, .gaze: .available, .screen: .available,
 ]
 
+/// A gate time `nanoseconds` after boot, after the Mac has slept for `slept` nanoseconds. It is
+/// made the way the app makes one, so no test uses a time that `GateTime` refuses.
+private func ns(_ nanoseconds: Int64, slept: Int64 = 0, _ boot: UUID = bootA) -> GateTime {
+  let uptime = UInt64(nanoseconds - slept)
+  return GateTime(
+    boot: boot, continuous: UInt64(nanoseconds), uptimeBefore: uptime, uptimeAfter: uptime)!
+}
+
 /// A gate time `milliseconds` after boot, after the Mac has slept for `slept` milliseconds.
 private func ms(_ milliseconds: Int64, _ boot: UUID = bootA, slept: Int64 = 0) -> GateTime {
-  GateTime(boot: boot, nanoseconds: milliseconds * 1_000_000, sleptNanoseconds: slept * 1_000_000)
+  ns(milliseconds * 1_000_000, slept: slept * 1_000_000, boot)
 }
 
 private func milliseconds(_ duration: Duration) -> Int64 { duration.nanoseconds / 1_000_000 }
@@ -90,6 +98,25 @@ extension GateReadings {
     let decision = decide(conditions, at: time)
     #expect(decision.shared == reason, sourceLocation: sourceLocation)
     #expect(decision.allowsAll == (reason == nil), sourceLocation: sourceLocation)
+  }
+
+  /// Decides with a clock sample that failed, whose continuous read was `continuous`, and checks
+  /// the stop that covers every stream.
+  fileprivate mutating func expect(
+    _ reason: CaptureGap.Reason?, _ conditions: LiveConditions = live(),
+    clockFailedAt continuous: UInt64, sourceLocation: SourceLocation = #_sourceLocation
+  ) {
+    let decision = decide(conditions, clockFailedAt: continuous)
+    #expect(decision.shared == reason, sourceLocation: sourceLocation)
+    #expect(decision.allowsAll == (reason == nil), sourceLocation: sourceLocation)
+  }
+
+  /// Asks whether the lock reading is due at `time` and checks the answer.
+  fileprivate mutating func expectSessionDue(
+    _ due: Bool, at time: GateTime, sourceLocation: SourceLocation = #_sourceLocation
+  ) {
+    let answer = sessionIsDue(at: time)
+    #expect(answer == due, sourceLocation: sourceLocation)
   }
 
   /// Decides at `time` and checks that only the streams whose permissions are polled stop, with
@@ -220,7 +247,7 @@ struct GateReadingsTests {
     readings.note(event, at: ms(150))
     readings.finish(ticket, .known(textArea), kept: false)
     // Each notice discards the lock reading too, so it has to be read again.
-    #expect(readings.sessionIsDue(at: ms(151)))
+    readings.expectSessionDue(true, at: ms(151))
     readings.recordSession(unlocked, at: ms(151))
     readings.poll(at: ms(151))
     readings.expect(.unconfirmed, at: ms(152))
@@ -239,7 +266,7 @@ struct GateReadingsTests {
     let pending = readings.startFocusRead(frontmostApp: .known(editor), at: ms(110))
     readings.expect(nil, at: ms(110))
     readings.expect(.unconfirmed, at: ms(260, slept: 150))
-    #expect(readings.sessionIsDue(at: ms(260, slept: 150)))
+    readings.expectSessionDue(true, at: ms(260, slept: 150))
     readings.finish(pending, .known(textArea), kept: false)
     readings.finish(poll, granted, kept: false)
     readings.recordSession(unlocked, at: ms(261, slept: 150))
@@ -275,10 +302,8 @@ struct GateReadingsTests {
     let evidence = GateReadings.wakeEvidence.nanoseconds
     var readings = ready()
     readings.note(.willSleep, at: ms(10))
-    let below = GateTime(boot: bootA, nanoseconds: 20_000_000, sleptNanoseconds: evidence - 1)
-    readings.expect(.sleep, at: below)
-    let wake = GateTime(boot: bootA, nanoseconds: 30_000_000, sleptNanoseconds: 2 * evidence - 1)
-    readings.expect(.unconfirmed, at: wake)
+    readings.expect(.sleep, at: ns(20_000_000, slept: evidence - 1))
+    readings.expect(.unconfirmed, at: ns(30_000_000, slept: evidence))
   }
 
   // Each uptime read may be off by up to half the span between the two, so the time slept at two
@@ -296,10 +321,28 @@ struct GateReadingsTests {
       boot: bootA, continuous: continuous, uptimeBefore: uptime, uptimeAfter: uptime + limit + 1)
     #expect(tooWide == nil)
     #expect(GateTime(boot: bootA, continuous: 5_000, uptimeBefore: 2, uptimeAfter: 1) == nil)
-    #expect(GateTime(boot: bootA, continuous: .max, uptimeBefore: 1, uptimeAfter: 2) == nil)
-    // Just after boot the uptime read after the continuous one can pass it.
-    let early = GateTime(boot: bootA, continuous: 100, uptimeBefore: 99, uptimeAfter: 103)
-    #expect(early?.sleptNanoseconds == -1)
+  }
+
+  // Just after boot the uptime midpoint can pass the continuous read. A shortfall up to
+  // `measurementLimit` counts as no sleep, and a larger one is refused. The time slept never
+  // passes the time since boot, because an uptime read is never below zero.
+  @Test func aGateTimeIsCheckedWhenItIsMade() throws {
+    let limit = UInt64(GateTime.measurementLimit.nanoseconds)
+    let early = try #require(
+      GateTime(boot: bootA, continuous: 100, uptimeBefore: 99, uptimeAfter: 103))
+    #expect(early.sleptNanoseconds == 0)
+    #expect(early.host == MonotonicTime(nanoseconds: 100))
+    let atLimit = try #require(
+      GateTime(boot: bootA, continuous: 100, uptimeBefore: 100 + limit, uptimeAfter: 100 + limit))
+    #expect(atLimit.sleptNanoseconds == 0)
+    let past = GateTime(
+      boot: bootA, continuous: 100, uptimeBefore: 101 + limit, uptimeAfter: 101 + limit)
+    #expect(past == nil)
+    let most = try #require(
+      GateTime(boot: bootA, continuous: 5_000, uptimeBefore: 0, uptimeAfter: 0))
+    #expect(most.sleptNanoseconds == most.nanoseconds)
+    #expect(most.host == MonotonicTime(nanoseconds: 0))
+    #expect(ms(500, slept: 200).host == MonotonicTime(nanoseconds: 300_000_000))
   }
 
   // Accessibility is revoked after a good reading, and then another app comes to the front.
@@ -347,8 +390,7 @@ struct GateReadingsTests {
     readings.recordSession(unlocked, at: ms(maximumAge - 50))
     // The read finishes late, but its age still counts from its start.
     readings.finish(ticket, .known(textArea), kept: true)
-    readings.expect(
-      nil, at: GateTime(boot: bootA, nanoseconds: maximumAge * 1_000_000 - 1, sleptNanoseconds: 0))
+    readings.expect(nil, at: ns(maximumAge * 1_000_000 - 1))
     readings.expect(.unconfirmed, at: ms(maximumAge))
   }
 
@@ -419,8 +461,8 @@ struct GateReadingsTests {
   // even though no notice arrived.
   @Test func aMissedLockNoticeIsCaughtByTheNextReconcile() {
     var readings = ready()
-    #expect(!readings.sessionIsDue(at: ms(interval - 1)))
-    #expect(readings.sessionIsDue(at: ms(interval)))
+    readings.expectSessionDue(false, at: ms(interval - 1))
+    readings.expectSessionDue(true, at: ms(interval))
     readings.read(at: ms(interval))
     readings.recordSession(locked, at: ms(interval))
     readings.expect(.screenLocked, at: ms(interval))
@@ -622,7 +664,7 @@ struct GateReadingsTests {
     readings.expect(.screenLocked, at: ms(12))
     if activated {
       readings.note(.sessionActivated, at: ms(20))
-      #expect(readings.sessionIsDue(at: ms(20)))
+      readings.expectSessionDue(true, at: ms(20))
       readings.read(at: ms(21))
       readings.expect(.unconfirmed, at: ms(22))
     }
@@ -692,7 +734,7 @@ struct GateReadingsTests {
     var readings = ready(at: ms(1_000))
     let ticket = readings.startFocusRead(frontmostApp: .known(editor), at: ms(1_010))
     readings.expect(.unconfirmed, at: ms(900))
-    #expect(readings.sessionIsDue(at: ms(900)))
+    readings.expectSessionDue(true, at: ms(900))
     readings.finish(ticket, .known(textArea), kept: false)
     readings.readAll(at: ms(901))
     readings.expect(nil, at: ms(902))
@@ -710,7 +752,7 @@ struct GateReadingsTests {
     readings.note(.willSleep, at: ms(10))
     readings.note(.locked, at: ms(11))
     readings.expect(.unconfirmed, at: ms(20, bootB))
-    #expect(readings.sessionIsDue(at: ms(20, bootB)))
+    readings.expectSessionDue(true, at: ms(20, bootB))
     readings.readAll(at: ms(21, bootB))
     readings.expect(nil, at: ms(22, bootB))
   }
@@ -730,12 +772,13 @@ struct GateReadingsTests {
     readings.expect(.excludedApp, frontmost("com.apple.loginwindow"), at: ms(10))
   }
 
-  // An app switch makes the lock reading due, so the next decision reads the dictionary first.
-  @Test func anAppSwitchMakesTheLockReadingDueAtOnce() {
+  // An app activation notice makes the lock reading due, so the next decision reads the
+  // dictionary first.
+  @Test func anAppActivationNoticeMakesTheLockReadingDueAtOnce() {
     var readings = ready()
-    #expect(!readings.sessionIsDue(at: ms(10)))
+    readings.expectSessionDue(false, at: ms(10))
     readings.note(.appActivated, at: ms(10))
-    #expect(readings.sessionIsDue(at: ms(10)))
+    readings.expectSessionDue(true, at: ms(10))
   }
 
   // Each measurement of the time slept is off by up to half of `measurementLimit`, so two
@@ -744,21 +787,149 @@ struct GateReadingsTests {
   @Test func aTimeSleptThatShrinksMoreThanTheMeasurementLimitDiscardsTheReadings() {
     let limit = GateTime.measurementLimit.nanoseconds
     let before: Int64 = 50_000_000
-    var readings = ready(at: ms(0, slept: 50))
-    readings.expect(
-      nil, at: GateTime(boot: bootA, nanoseconds: 1, sleptNanoseconds: before - limit))
-    let shrunk = GateTime(boot: bootA, nanoseconds: 2, sleptNanoseconds: before - 2 * limit - 1)
-    readings.expect(.unconfirmed, at: shrunk)
+    var readings = ready(at: ms(100, slept: 50))
+    let ticket = readings.startPermissionRead(at: ms(100, slept: 50))
+    readings.expect(nil, at: ns(100_000_001, slept: before - limit))
+    readings.expect(.unconfirmed, at: ns(100_000_002, slept: before - 2 * limit - 1))
+    readings.finish(ticket, granted, kept: false)
   }
 
-  // The time slept drops and comes back. Coming back to a value it showed before is no evidence
-  // of a wake, so a sleep notice holds. Growth past the most it has shown is still a wake.
+  // The time slept drops and comes back. A wake is growth over the time slept at the notice, so
+  // coming back to it does not end the notice, although it discards the readings.
   @Test func aReboundAfterABadMeasurementDoesNotEndASleepNotice() {
-    var readings = ready(at: ms(0, slept: 50))
-    readings.note(.willSleep, at: ms(10, slept: 50))
-    readings.expect(.sleep, at: ms(20, slept: 0))
-    readings.expect(.sleep, at: ms(30, slept: 50))
-    readings.expect(.unconfirmed, at: ms(40, slept: 60))
+    var readings = ready(at: ms(100, slept: 50))
+    readings.note(.willSleep, at: ms(110, slept: 50))
+    readings.expect(.sleep, at: ms(120, slept: 0))
+    readings.expect(.sleep, at: ms(130, slept: 50))
+    readings.expect(.unconfirmed, at: ms(140, slept: 60))
+    // A notice whose own time slept shrank counts from the last usable time before it.
+    var shrunk = ready(at: ms(100, slept: 50))
+    shrunk.note(.willSleep, at: ms(110, slept: 0))
+    shrunk.expect(.sleep, at: ms(120, slept: 50))
+    shrunk.expect(.unconfirmed, at: ms(130, slept: 60))
+  }
+
+  // The review's sequence. The time slept drops, fresh readings are taken, and then it grows by
+  // 20 ms, less than it showed before the drop. Growth over the previous time is a wake, so the
+  // readings and the reads and polls in flight are discarded.
+  @Test func growthAfterADropInTheTimeSleptDiscardsTheReadings() {
+    var readings = ready(at: ms(100, slept: 50))
+    readings.expect(nil, at: ms(100, slept: 50))
+    readings.expect(.unconfirmed, at: ms(110))
+    readings.readAll(at: ms(111))
+    readings.expect(nil, at: ms(111))
+    var rebound = readings
+    readings.expect(.unconfirmed, at: ms(132, slept: 20))
+    let read = rebound.startFocusRead(frontmostApp: .known(editor), at: ms(112))
+    let poll = rebound.startPermissionRead(at: ms(112))
+    rebound.expect(.unconfirmed, at: ms(170, slept: 50))
+    rebound.finish(read, .known(textArea), kept: false)
+    rebound.finish(poll, granted, kept: false)
+  }
+
+  // The Mac sleeps for 150 ms with no notice between a focus read and the next decision. The
+  // reading is younger than `maximumAge`, but the growth in the time slept discards it, also
+  // after a bad measurement once showed more time slept.
+  @Test(arguments: [0, 200] as [Int64])
+  func aShortSleepWithNoNoticeDiscardsAFocusReadTakenBeforeIt(sleptBefore: Int64) {
+    var readings = ready(at: ms(400, slept: sleptBefore))
+    readings.readAll(at: ms(410))
+    readings.read(at: ms(500))
+    readings.expect(nil, at: ms(500))
+    readings.expect(.unconfirmed, at: ms(660, slept: 150))
+  }
+
+  // The clock sample taken for a sleep notice fails. A wake is measured from the last usable time
+  // before the notice, or from the next one when there was none.
+  @Test func aSleepNoticeWithNoUsableTimeCountsFromTheNearestUsableTime() {
+    var readings = ready(at: ms(100, slept: 20))
+    readings.note(.willSleep, at: nil)
+    readings.readAll(at: ms(200, slept: 25))
+    readings.expect(.sleep, at: ms(200, slept: 25))
+    readings.expect(.unconfirmed, at: ms(300, slept: 30))
+    readings.readAll(at: ms(301, slept: 30))
+    readings.expect(nil, at: ms(302, slept: 30))
+    var first = GateReadings()
+    first.note(.willSleep, at: nil)
+    first.readAll(at: ms(500, slept: 200))
+    first.expect(.sleep, at: ms(500, slept: 200))
+    first.expect(.sleep, at: ms(600, slept: 209))
+    first.expect(.unconfirmed, at: ms(700, slept: 210))
+  }
+
+  @Test func aNoticeWithNoUsableTimeStillApplies() {
+    var locked = ready()
+    locked.note(.locked, at: nil)
+    locked.expect(.screenLocked, at: ms(10))
+    var resigned = ready()
+    resigned.note(.sessionResigned, at: nil)
+    resigned.expect(.screenLocked, at: ms(10))
+    var focus = ready()
+    focus.note(.focusChanged, at: nil)
+    focus.expect(.unconfirmed, at: ms(10))
+  }
+
+  // The review's sequence. A decision at 130 ms, then a clock sample at 120 ms reaches
+  // `sessionIsDue(at:)` first, as when the app asks before it decides. The question applies the
+  // time, so the time that went back discards the readings and the next decision stops.
+  @Test func aTimeThatWentBackIsNotHiddenByTheLockScheduleQuestion() {
+    var readings = ready(at: ms(100))
+    readings.expect(nil, at: ms(130))
+    readings.expectSessionDue(true, at: ms(120))
+    readings.expect(.unconfirmed, at: ms(131))
+  }
+
+  // The review's sequence. A read whose attribute calls fail, or are refused for lack of access,
+  // finishes late, and the decision comes exactly `maximumAge` after the read started. The element
+  // has expired, but what failed still decides the reason, while focus changes are observed and
+  // while the registration is pending.
+  @Test(
+    arguments: [FocusObservation.observing, .pending],
+    [
+      (AttributeRead.failed, CaptureGap.Reason.captureFault),
+      (.permissionMissing, .permissionMissing),
+    ]
+  )
+  func aLatePartialReadKeepsItsReasonWhenItExpires(
+    _ observation: FocusObservation, _ failure: (AttributeRead, CaptureGap.Reason)
+  ) {
+    var readings = ready()
+    let conditions = live { $0.focusObservation = observation }
+    readings.expect(observation == .pending ? .unconfirmed : nil, conditions, at: ms(1))
+    let ticket = readings.startFocusRead(frontmostApp: .known(editor), at: ms(2))
+    readings.recordSession(unlocked, at: ms(2 + maximumAge))
+    let partial = FocusedElement.reading(role: failure.0, subrole: failure.0, owner: editor)
+    readings.finish(ticket, partial, kept: true)
+    readings.expect(failure.1, conditions, at: ms(2 + maximumAge))
+  }
+
+  // A clock sample fails, as when the two uptime reads are too far apart. No reading that needs a
+  // time counts, so the decision stops as `unconfirmed`. Once no sample has succeeded for
+  // `maximumAge`, it stops as `captureFault`. A stop that needs no time keeps its place in the
+  // gate's order, and a single failure changes no reading.
+  @Test func aFailedClockSampleStopsAndIsAFaultOnceNoSampleHasSucceededForTheMaximumAge() {
+    let age = UInt64(GateReadings.maximumAge.nanoseconds)
+    let last: UInt64 = 100_000_000
+    var readings = ready(at: ms(100))
+    readings.expect(.unconfirmed, clockFailedAt: last + 1_000_000)
+    readings.expect(.unconfirmed, clockFailedAt: last + age - 1)
+    readings.expect(.captureFault, clockFailedAt: last + age)
+    readings.expect(.secureInput, live { $0.secureInput = true }, clockFailedAt: last + age)
+    readings.expect(.userPaused, live { $0.paused = true }, clockFailedAt: last + age)
+    var once = ready(at: ms(100))
+    once.expect(.unconfirmed, clockFailedAt: last + 1_000_000)
+    once.expect(nil, at: ms(102))
+    var failedRead = ready(at: ms(100))
+    let ticket = failedRead.startFocusRead(frontmostApp: .known(editor), at: ms(101))
+    failedRead.finish(ticket, .unreadable, kept: true)
+    failedRead.expect(.captureFault, clockFailedAt: last + 2_000_000)
+    var never = GateReadings()
+    let first: UInt64 = 5_000_000_000
+    never.expect(.unconfirmed, clockFailedAt: first)
+    never.expect(.unconfirmed, clockFailedAt: first + age - 1)
+    never.expect(.captureFault, clockFailedAt: first + age)
+    never.readAll(at: ms(5_400))
+    never.expect(nil, at: ms(5_400))
   }
 
   // While focus changes are not observed, what the element shows still counts. A known stop is
@@ -792,22 +963,24 @@ struct GateReadingsTests {
     readings.expect(reason, unobserved, at: ms(12))
   }
 
-  // Times this far apart never occur on a Mac, but arithmetic on them must not trap. The readings
-  // are uncertain, so they are discarded, and a sleep notice holds.
-  @Test(arguments: [
-    (Int64(-1), Int64(0), Int64.max, Int64(0)), (0, -1, 1, .max), (0, .max, 1, .min),
-  ])
-  func extremeTimesDiscardTheReadingsInsteadOfTrapping(
-    from: Int64, sleptFrom: Int64, to: Int64, sleptTo: Int64
-  ) {
+  // A time below zero, a time slept below minus `measurementLimit` and a time past `Int64.max`
+  // cannot be made, so no difference the gate takes can overflow. The widest times it accepts
+  // reach every comparison.
+  @Test func extremeTimesAreRefusedWhenTheyAreMade() {
+    let limit = UInt64(GateTime.measurementLimit.nanoseconds)
+    let past = UInt64(Int64.max) + 1
+    #expect(GateTime(boot: bootA, continuous: past, uptimeBefore: 0, uptimeAfter: 0) == nil)
+    #expect(GateTime(boot: bootA, continuous: .max, uptimeBefore: .max, uptimeAfter: .max) == nil)
+    #expect(
+      GateTime(boot: bootA, continuous: 0, uptimeBefore: limit + 1, uptimeAfter: limit + 1) == nil)
     var readings = GateReadings()
-    readings.readAll(at: GateTime(boot: bootA, nanoseconds: from, sleptNanoseconds: sleptFrom))
+    readings.readAll(at: ns(0))
     var asleep = readings
-    let later = GateTime(boot: bootA, nanoseconds: to, sleptNanoseconds: sleptTo)
-    readings.expect(.unconfirmed, at: later)
-    asleep.note(
-      .willSleep, at: GateTime(boot: bootA, nanoseconds: from, sleptNanoseconds: sleptFrom))
-    asleep.expect(.sleep, at: later)
+    readings.expect(.unconfirmed, at: ns(.max))
+    asleep.note(.willSleep, at: ns(0))
+    asleep.expect(.unconfirmed, at: ns(.max, slept: .max))
+    asleep.readAll(at: ns(.max, slept: .max))
+    asleep.expect(nil, at: ns(.max, slept: .max))
   }
 
   @Test func eachIntervalLeavesRoomBeforeItsReadingExpires() {

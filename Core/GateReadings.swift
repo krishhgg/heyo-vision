@@ -3,43 +3,44 @@ import Foundation
 /// A moment on the clock the capture gate measures the age of its readings with.
 ///
 /// `nanoseconds` counts from boot and keeps counting while the Mac sleeps, as
-/// `mach_continuous_time` does, so a reading taken before a sleep is out of date after it even
-/// when no wake notification arrives. It is not `MonotonicTime`, which stops during sleep.
-/// `sleptNanoseconds` is how long the Mac has slept since boot. It is the gap between that clock
-/// and one that stops during sleep, so when it grows, the Mac has slept and woken.
-public struct GateTime: Equatable, Sendable {
-  /// The widest span between the two reads of the clock that stops during sleep that
-  /// `init(boot:continuous:uptimeBefore:uptimeAfter:)` accepts.
+/// `mach_continuous_time` does. `sleptNanoseconds` is how long the Mac has slept since boot, the
+/// gap between that clock and the host clock of `MonotonicTime`, which stops during sleep. The
+/// memberwise initializer checks nothing and is internal. Outside `Core` the only way to make one
+/// is `init(boot:continuous:uptimeBefore:uptimeAfter:)`, so both counts are at least zero and the
+/// time slept is never more than the time since boot.
+public struct GateTime: Sendable {
+  /// The widest span between the two uptime reads that `GateTime` accepts.
   public static let measurementLimit = Duration.milliseconds(1)
 
-  public var boot: UUID
-  public var nanoseconds: Int64
-  public var sleptNanoseconds: Int64
-
-  public init(boot: UUID, nanoseconds: Int64, sleptNanoseconds: Int64) {
-    self.boot = boot
-    self.nanoseconds = nanoseconds
-    self.sleptNanoseconds = sleptNanoseconds
-  }
-
-  /// Builds a time from one read of the clock that runs through sleep, taken between two reads of
-  /// the clock that stops during sleep, all in nanoseconds. The time slept is measured against the
-  /// midpoint of the two, so it is off by at most half their span. Returns nil when the span is
-  /// wider than `measurementLimit`, because the time slept would be too uncertain.
-  public init?(boot: UUID, continuous: UInt64, uptimeBefore: UInt64, uptimeAfter: UInt64) {
-    guard uptimeBefore <= uptimeAfter,
-      uptimeAfter - uptimeBefore <= UInt64(Self.measurementLimit.nanoseconds),
-      let continuous = Int64(exactly: continuous),
-      let uptime = Int64(exactly: uptimeBefore + (uptimeAfter - uptimeBefore) / 2)
-    else { return nil }
-    self.init(boot: boot, nanoseconds: continuous, sleptNanoseconds: continuous - uptime)
-  }
+  public let boot: UUID
+  public let nanoseconds: Int64
+  public let sleptNanoseconds: Int64
 }
 
-/// A change the app learned of from a notification. A notification only makes the gate react
-/// sooner. The gate stays correct when one is late or never arrives, except for the limits that
-/// `docs/decisions.md` states.
-public enum GateEvent: Equatable, Sendable {
+extension GateTime {
+  /// Builds a time from one continuous clock read taken between two uptime reads, in nanoseconds.
+  /// The time slept is measured against the midpoint of the uptime reads, so it is off by at most
+  /// half their span. A time slept down to minus `measurementLimit`, as just after boot, counts as
+  /// zero. Returns nil when the span or a larger shortfall passes `measurementLimit`, or when the
+  /// continuous read does not fit in an `Int64`.
+  public init?(boot: UUID, continuous: UInt64, uptimeBefore: UInt64, uptimeAfter: UInt64) {
+    let limit = UInt64(Self.measurementLimit.nanoseconds)
+    guard uptimeBefore <= uptimeAfter, uptimeAfter - uptimeBefore <= limit,
+      let elapsed = Int64(exactly: continuous)
+    else { return nil }
+    let uptime = uptimeBefore + (uptimeAfter - uptimeBefore) / 2
+    guard uptime <= continuous || uptime - continuous <= limit else { return nil }
+    let slept = Int64(continuous - min(uptime, continuous))
+    self.init(boot: boot, nanoseconds: elapsed, sleptNanoseconds: slept)
+  }
+
+  /// The same moment on the host clock, which stops during sleep and which sample timestamps use.
+  public var host: MonotonicTime { MonotonicTime(nanoseconds: nanoseconds - sleptNanoseconds) }
+}
+
+/// A change the app learned of from a notification. A notification can make the gate react
+/// sooner, and `docs/decisions.md` states what is lost when one is late or never arrives.
+public enum GateEvent: Sendable {
   /// Another app became frontmost. The lock reading falls due at once.
   case appActivated
   /// The focused element changed inside the frontmost app.
@@ -52,17 +53,14 @@ public enum GateEvent: Equatable, Sendable {
   case locked
   /// The screen unlocked.
   case unlocked
-  /// This user's session stopped being the active one, as at a switch to another user. The
-  /// session is off the console until the next dictionary reading.
+  /// This user's session stopped being the active one, as at a switch to another user.
   case sessionResigned
-  /// This user's session became the active one again. That shows neither that it is on the
-  /// console nor that the screen is unlocked, so the console is unknown until the next dictionary
-  /// reading.
+  /// This user's session became the active one again, which says nothing about the console.
   case sessionActivated
 }
 
 /// Whether the app hears when the focused element changes inside the frontmost app.
-public enum FocusObservation: Equatable, Sendable {
+public enum FocusObservation: Sendable {
   /// The app is registered for the frontmost app's focus changes.
   case observing
   /// The app is still registering for the frontmost app's focus changes.
@@ -72,9 +70,8 @@ public enum FocusObservation: Equatable, Sendable {
 }
 
 /// The conditions the app reads again at every decision, because each read is cheap.
-public struct LiveConditions: Equatable, Sendable {
-  /// The frontmost app's bundle ID, or `.unreadable` when there is no frontmost app or it has no
-  /// bundle ID.
+public struct LiveConditions: Sendable {
+  /// The frontmost app's bundle ID, or `.unreadable` when there is none or it has no bundle ID.
   public var frontmostApp: Reading<String>
   public var exclusions: Reading<ExclusionList>
   public var secureInput: Bool
@@ -96,9 +93,8 @@ public struct LiveConditions: Equatable, Sendable {
 }
 
 /// Marks one focus read, so that its result can be checked against what happened while it ran.
-/// Only `GateReadings` makes one, and it counts only in the value that made it. The newest read
-/// started is not always the one that sampled last, so focus reads must not overlap.
-public struct FocusTicket: Equatable, Sendable {
+/// It counts only in the `GateReadings` value that made it. Focus reads must not overlap.
+public struct FocusTicket: Sendable {
   let serial: Int
   let epoch: Int
   let started: GateTime
@@ -106,29 +102,17 @@ public struct FocusTicket: Equatable, Sendable {
 }
 
 /// Marks one poll of the permissions, so that its result can be checked against what happened
-/// while it ran. Only `GateReadings` makes one, and it counts only in the value that made it.
-/// Polls must not overlap, for the same reason as focus reads.
-public struct PermissionTicket: Equatable, Sendable {
+/// while it ran. It counts only in the `GateReadings` value that made it. Polls must not overlap.
+public struct PermissionTicket: Sendable {
   let serial: Int
   let epoch: Int
   let started: GateTime
 }
 
 /// The capture gate's readings of the conditions that are too slow to read at every decision,
-/// and the rules for when each still counts.
-///
-/// The app reads the focused element and the lock state on a schedule and polls the permissions,
-/// tells this value about transitions it hears of, and passes the cheap conditions in at every
-/// decision. A transition discards the focus reading, and a result from a read that started before
-/// it is thrown away. A focus reading counts only under the frontmost app it was read under. A
-/// known reading counts only until its maximum age, measured from when its read started. A read
-/// that failed is kept until a newer reading replaces it, so it reports a fault even when it ran
-/// long. A sleep notice stops capture until there is evidence of a wake, and a lock holds until
-/// there is evidence of an unlock. Whether the session is on the console is a separate fact, and
-/// no reading of it adds or ends a lock. A wake discards every reading. Time going back, a time
-/// slept that shrinks and arithmetic that overflows discard every reading and keep the sleep and
-/// the lock. A new boot discards everything.
-public struct GateReadings: Equatable, Sendable {
+/// and the rules for when each still counts, which `docs/decisions.md` states. Every entry that
+/// takes a `GateTime` compares it with the previous one first.
+public struct GateReadings: Sendable {
   /// How long a known focus or lock reading stays current, counted from when its read started.
   public static let maximumAge = Duration.milliseconds(300)
   /// How often the app reads the focused element and the lock state.
@@ -137,40 +121,40 @@ public struct GateReadings: Equatable, Sendable {
   public static let permissionMaximumAge = Duration.seconds(3)
   /// How often the app polls the Input Monitoring, Camera and Screen Recording permissions.
   public static let permissionInterval = Duration.seconds(1)
-  /// The least growth in `GateTime.sleptNanoseconds` from one moment to the next that counts as a
-  /// sleep and a wake.
+  /// The least growth in `GateTime.sleptNanoseconds` that counts as a sleep and a wake.
   public static let wakeEvidence = Duration.milliseconds(10)
 
-  private struct Timed<Value: Equatable & Sendable>: Equatable, Sendable {
+  private struct Timed<Value: Equatable & Sendable> {
     var reading: Reading<Value>
     var started: GateTime
   }
 
-  /// A lock notice that no unlock has ended, and whether a dictionary reading taken after it
-  /// showed the lock.
-  private enum LockNotice: Equatable, Sendable { case unconfirmed, confirmed }
+  /// Whether a dictionary reading taken after the lock notice showed the lock.
+  private enum LockNotice { case unconfirmed, confirmed }
 
-  private var focus: Timed<FocusedElement?>?
-  /// The ticket of the read that `focus` came from.
-  private var focusTicket: FocusTicket?
+  private var focus: (ticket: FocusTicket, reading: Reading<FocusedElement?>)?
   /// Whether this user's session is off the console, from the dictionary or a notice.
   private var offConsole: Timed<Bool>?
   private var permissions: Timed<[CaptureStream: StreamAvailability]>?
   /// The serial of the poll that `permissions` came from.
   private var permissionSerial = 0
   private var asleep = false
+  /// The time slept that a wake must grow past by `wakeEvidence`, once there is a usable time.
+  private var sleptAtNotice: Int64?
   private var lockNotice: LockNotice?
   /// Whether the last dictionary reading on the console showed the screen locked.
   private var dictionaryLocked = false
-  /// Goes up at every transition. A focus ticket from an earlier epoch is out of date.
+  /// Goes up at every transition, and outdates every focus ticket from before.
   private var epoch = 0
-  /// Goes up whenever every reading is discarded and at a new boot. A permission ticket from an
-  /// earlier one is out of date.
+  /// Goes up whenever every reading is discarded, and outdates every permission ticket from before.
   private var permissionEpoch = 0
   private var serial = 0
+  /// The previous time the gate was given, which the next one is compared with.
   private var latest: GateTime?
-  /// The most time slept that this boot has shown. Only growth past it is a wake.
-  private var mostSlept: Int64 = .min
+  /// The time slept at the newest time that neither went back nor shrank.
+  private var usableSlept: Int64?
+  /// The continuous clock read of the first failed sample, for when no sample has succeeded.
+  private var firstFailure: UInt64?
   private var lastApp: Reading<String>?
   private var lastTrusted: Bool?
   private var lastPaused: Bool?
@@ -196,9 +180,8 @@ public struct GateReadings: Equatable, Sendable {
   public mutating func finishFocusRead(_ ticket: FocusTicket, _ result: Reading<FocusedElement?>)
     -> Bool
   {
-    guard ticket.epoch == epoch, ticket.serial > focusTicket?.serial ?? 0 else { return false }
-    focus = Timed(reading: result, started: ticket.started)
-    focusTicket = ticket
+    guard ticket.epoch == epoch, ticket.serial > focus?.ticket.serial ?? 0 else { return false }
+    focus = (ticket, result)
     return true
   }
 
@@ -209,7 +192,7 @@ public struct GateReadings: Equatable, Sendable {
     return PermissionTicket(serial: serial, epoch: permissionEpoch, started: time)
   }
 
-  /// Keeps the result of the poll that `ticket` started, unless the Mac woke, time went back or a
+  /// Keeps the result of the poll that `ticket` started, unless every reading was discarded or a
   /// poll that started later has already finished. Returns whether it was kept.
   @discardableResult
   public mutating func finishPermissionRead(
@@ -222,11 +205,9 @@ public struct GateReadings: Equatable, Sendable {
   }
 
   /// Keeps what the session dictionary said, from a read that started at `time`. Nil means that
-  /// the dictionary could not be copied. A change in what it means is a transition. A reading on
-  /// the console that shows the lock confirms a lock notice, and one that shows no lock ends a
-  /// confirmed notice. A reading off the console says nothing about the lock. A read that started
-  /// before the newest moment the gate has seen may have sampled the dictionary before a notice.
-  /// It can show a lock, it discards every reading, and it is not kept.
+  /// the dictionary could not be copied. A read that started before the previous time may have
+  /// sampled the dictionary before a notice. It can show a lock, it discards every reading, and
+  /// neither it nor its time is kept.
   public mutating func recordSession(_ observation: SessionObservation?, at time: GateTime) {
     let state = observation?.state ?? .unreadable
     if let latest, latest.boot == time.boot, time.nanoseconds < latest.nanoseconds {
@@ -250,35 +231,59 @@ public struct GateReadings: Equatable, Sendable {
   }
 
   /// Whether the lock state should be read again, because there is no reading or the one there is
-  /// is at least `readInterval` old.
-  public func sessionIsDue(at time: GateTime) -> Bool {
+  /// is at least `readInterval` old. It applies `time` first, as every other entry does.
+  public mutating func sessionIsDue(at time: GateTime) -> Bool {
+    observe(time)
     guard let offConsole else { return true }
     return !Self.isYounger(than: Self.readInterval, offConsole.started, at: time)
   }
 
-  /// Applies a transition the app heard of from a notification.
-  public mutating func note(_ event: GateEvent, at time: GateTime) {
-    observe(time)
+  /// Applies a transition the app heard of from a notification. `time` is nil when the clock
+  /// sample taken for the notice failed.
+  public mutating func note(_ event: GateEvent, at time: GateTime?) {
+    if let time { observe(time) }
     discardFocus()
     switch event {
     case .focusChanged: break
-    case .willSleep: asleep = true
-    case .didWake: wake()
+    case .willSleep:
+      asleep = true
+      sleptAtNotice = usableSlept
+    case .didWake:
+      asleep = false
+      discardReadings()
     case .locked: lockNotice = .unconfirmed
     case .unlocked:
       lockNotice = nil
       offConsole = nil
-    case .sessionResigned: offConsole = Timed(reading: .known(true), started: time)
+    case .sessionResigned: offConsole = latest.map { Timed(reading: .known(true), started: $0) }
     case .appActivated, .sessionActivated: offConsole = nil
     }
   }
 
-  /// Decides at `time` from the readings that still count and the conditions read just now. A
-  /// change of frontmost app, of Accessibility trust, of focus observation or of the pause switch
-  /// since the last call is a transition and discards the focus reading first.
+  /// Decides at `time` from the readings that still count and the conditions read just now.
   public mutating func decide(_ live: LiveConditions, at time: GateTime) -> CaptureDecision {
-    let app = live.frontmostApp.checkedBundleID
     observe(time)
+    return conclude(live, at: time, clockFault: false)
+  }
+
+  /// Decides when the clock sample for this decision failed, from the one continuous clock read
+  /// that the sample took. No reading that needs a time counts, and once no sample has succeeded
+  /// for `maximumAge`, the missing lock reading is a fault.
+  public mutating func decide(_ live: LiveConditions, clockFailedAt continuous: UInt64)
+    -> CaptureDecision
+  {
+    if latest == nil, firstFailure == nil { firstFailure = continuous }
+    let since = latest.map { UInt64($0.nanoseconds) } ?? firstFailure ?? continuous
+    let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
+    return conclude(live, at: nil, clockFault: fault)
+  }
+
+  /// A change of frontmost app, of Accessibility trust, of focus observation or of the pause
+  /// switch since the last decision is a transition and discards the focus reading first.
+  private mutating func conclude(_ live: LiveConditions, at time: GateTime?, clockFault: Bool)
+    -> CaptureDecision
+  {
+    let app = live.frontmostApp.checkedBundleID
     let changes = [
       Self.changed(&lastApp, to: app), Self.changed(&lastTrusted, to: live.accessibilityTrusted),
       Self.changed(&lastObservation, to: live.focusObservation),
@@ -290,39 +295,41 @@ public struct GateReadings: Equatable, Sendable {
       streams = polled
     }
     streams[.focusedElement] = live.accessibilityTrusted ? .available : .permissionMissing
+    var lock = current(offConsole, Self.maximumAge, at: time)
+    if lockNotice != nil || dictionaryLocked { lock = .known(true) }
+    if clockFault, lock == .unconfirmed { lock = .unreadable }
     let conditions = CaptureConditions(
       frontmostApp: app, exclusions: live.exclusions, secureInput: .known(live.secureInput),
-      focusedElement: focusReading(live, under: app, at: time),
-      screenLocked: lockNotice != nil || dictionaryLocked
-        ? .known(true) : current(offConsole, Self.maximumAge, at: time),
+      focusedElement: focusReading(live, under: app, at: time), screenLocked: lock,
       streams: streams, paused: live.paused, asleep: asleep)
     return CaptureGate.decide(conditions)
   }
 
-  /// While focus changes are not observed, an element that shows a stop of its own still reports
-  /// it, and so does a read that failed. Anything else stops for the observation.
-  private func focusReading(_ live: LiveConditions, under app: Reading<String>, at time: GateTime)
+  /// What the focus reading counts as, fresh or not. A read that failed, or a part of one, keeps
+  /// its reason at any age. An element that shows a stop of its own reports it while it is fresh.
+  /// Anything else counts only while it is fresh and focus changes are observed.
+  private func focusReading(_ live: LiveConditions, under app: Reading<String>, at time: GateTime?)
     -> Reading<FocusedElement?>
   {
     guard live.accessibilityTrusted else { return .permissionMissing }
-    let read =
-      focusTicket?.frontmostApp == app ? current(focus, Self.maximumAge, at: time) : .unconfirmed
-    let unobserved: Reading<FocusedElement?>
-    switch live.focusObservation {
-    case .observing: return read
-    case .pending: unobserved = .unconfirmed
-    case .failed: unobserved = .unreadable
-    }
-    switch read {
-    case .known(let element?) where element.showsStop(live.exclusions): return read
-    case .known, .unconfirmed: return unobserved
-    case .permissionMissing, .unreadable: return read
+    let unobserved: Reading<FocusedElement?> =
+      live.focusObservation == .failed ? .unreadable : .unconfirmed
+    guard let focus, focus.ticket.frontmostApp == app else { return unobserved }
+    let fresh = Self.isYounger(than: Self.maximumAge, focus.ticket.started, at: time)
+    switch focus.reading {
+    case .known(let element):
+      if !fresh, let failure = element?.failure { return failure }
+      let showsStop = element?.showsStop(live.exclusions) == true
+      let counts = fresh && (live.focusObservation == .observing || showsStop)
+      return counts ? focus.reading : unobserved
+    case .permissionMissing, .unreadable: return focus.reading
+    case .unconfirmed: return unobserved
     }
   }
 
-  /// A known reading counts until it is `maximumAge` old. A failed read stops capture whatever its
-  /// age, so it counts until it is replaced.
-  private func current<Value>(_ timed: Timed<Value>?, _ maximumAge: Duration, at time: GateTime)
+  /// A known reading counts until it is `maximumAge` old, and never without a time. A failed read
+  /// stops capture whatever its age, so it counts until it is replaced.
+  private func current<Value>(_ timed: Timed<Value>?, _ maximumAge: Duration, at time: GateTime?)
     -> Reading<Value>
   {
     guard let timed else { return .unconfirmed }
@@ -330,11 +337,12 @@ public struct GateReadings: Equatable, Sendable {
     return Self.isYounger(than: maximumAge, timed.started, at: time) ? timed.reading : .unconfirmed
   }
 
-  /// An age too large to measure is not younger than anything.
-  private static func isYounger(than limit: Duration, _ start: GateTime, at time: GateTime) -> Bool
+  private static func isYounger(than limit: Duration, _ start: GateTime, at time: GateTime?)
+    -> Bool
   {
-    let (age, overflow) = time.nanoseconds.subtractingReportingOverflow(start.nanoseconds)
-    return start.boot == time.boot && !overflow && age >= 0 && age < limit.nanoseconds
+    guard let time else { return false }
+    let age = time.nanoseconds - start.nanoseconds
+    return start.boot == time.boot && age >= 0 && age < limit.nanoseconds
   }
 
   /// Sets `last` to `value` and says whether it held a different value before.
@@ -343,36 +351,31 @@ public struct GateReadings: Equatable, Sendable {
     return last.map { $0 != value } ?? false
   }
 
-  /// A new boot discards everything. Time going back, a time slept that shrinks by more than
-  /// two measurements can differ, and a change too large to measure discard every reading. Growth
-  /// in the time slept past the most it has shown is a wake, so a drop and a rebound are not.
+  /// Compares `time` with the previous time. A time that went back, or whose time slept shrank by
+  /// more than `measurementLimit`, is not usable for a sleep notice. A wake discards every reading.
   private mutating func observe(_ time: GateTime) {
-    defer {
-      latest = time
-      mostSlept = max(mostSlept, time.sleptNanoseconds)
+    defer { latest = time }
+    if let latest, latest.boot != time.boot {
+      let kept = (epoch + 1, permissionEpoch + 1, serial)
+      self = GateReadings()
+      (epoch, permissionEpoch, serial) = kept
+    } else if let latest {
+      let growth = time.sleptNanoseconds - latest.sleptNanoseconds
+      if time.nanoseconds < latest.nanoseconds || growth < -GateTime.measurementLimit.nanoseconds {
+        discardReadings()
+        return
+      }
+      if growth >= Self.wakeEvidence.nanoseconds { discardReadings() }
     }
-    guard let latest else { return }
-    let shrink = latest.sleptNanoseconds.subtractingReportingOverflow(time.sleptNanoseconds)
-    let growth = time.sleptNanoseconds.subtractingReportingOverflow(mostSlept)
-    if latest.boot != time.boot {
-      var fresh = GateReadings()
-      fresh.epoch = epoch + 1
-      fresh.permissionEpoch = permissionEpoch + 1
-      fresh.serial = serial
-      self = fresh
-    } else if time.nanoseconds < latest.nanoseconds || shrink.overflow || growth.overflow
-      || shrink.partialValue > GateTime.measurementLimit.nanoseconds
-    {
-      discardReadings()
-    } else if growth.partialValue >= Self.wakeEvidence.nanoseconds {
-      wake()
+    usableSlept = time.sleptNanoseconds
+    if asleep {
+      let baseline = sleptAtNotice ?? time.sleptNanoseconds
+      sleptAtNotice = baseline
+      if time.sleptNanoseconds - baseline >= Self.wakeEvidence.nanoseconds {
+        asleep = false
+        discardReadings()
+      }
     }
-  }
-
-  /// A wake ends a sleep notice and discards every reading. A lock stays.
-  private mutating func wake() {
-    asleep = false
-    discardReadings()
   }
 
   private mutating func discardReadings() {
@@ -384,7 +387,6 @@ public struct GateReadings: Equatable, Sendable {
 
   private mutating func discardFocus() {
     focus = nil
-    focusTicket = nil
     epoch += 1
   }
 }
@@ -393,10 +395,8 @@ extension FocusedElement {
   /// Whether the element alone stops capture, as a secure text field, an excluded owner or a part
   /// that could not be read. The default exclusions apply when the list is not known.
   fileprivate func showsStop(_ exclusions: Reading<ExclusionList>) -> Bool {
-    let element = checked
     let list = if case .known(let list) = exclusions { list } else { ExclusionList() }
-    return element.isSecureTextField || !element.isComplete
-      || element.owner.map(list.excludes) == true
+    return failure != nil || checked.isSecureTextField || checked.owner.map(list.excludes) == true
   }
 }
 
