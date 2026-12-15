@@ -322,4 +322,17 @@ struct TrackerReplayTests {
     #expect(
       input(gaps) == [Span(.unconfirmed, 10_300, 10_400), Span(.secureInput, 10_400, 10_500)])
   }
+
+  // A failed sample at 10400 ms comes 400 ms after the last time that counted, so the missing
+  // lock reading is a fault. A failed sample taken at 10100 ms comes after it. It is judged at
+  // the newer read, so the fault stands.
+  @Test func aLateOlderFailedSampleKeepsTheClockFault() {
+    var gate = GateReadings()
+    _ = gate.refresh(t(10_000))
+    let early = gate.decide(live(), clockFailedAt: failed(10_299))
+    let fault = gate.decide(live(), clockFailedAt: failed(10_400))
+    let late = gate.decide(live(), clockFailedAt: failed(10_100))
+    #expect(early.answer != fault.answer)
+    #expect(late.answer == fault.answer)
+  }
 }

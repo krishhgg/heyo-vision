@@ -362,15 +362,15 @@ public struct GateReadings: Sendable {
   /// no sample has succeeded for `maximumAge`, the missing lock reading is a fault. A time whose
   /// continuous read is before the read no longer counts. The later of the read and the newest
   /// continuous read the gate was given in the boot is the decision's `read`. It stands for the
-  /// decision's time in the comparison with the previous decision's `validUntil` and in the
-  /// decision's `host`.
+  /// decision's time in the fault's `maximumAge`, in the comparison with the previous decision's
+  /// `validUntil` and in the decision's `host`.
   public mutating func decide(_ live: LiveConditions, clockFailedAt continuous: UInt64)
     -> GateDecision
   {
     if latest == nil, firstFailure == nil { firstFailure = continuous }
     let since = latest.map { UInt64($0.nanoseconds) } ?? firstFailure ?? continuous
-    let fault = continuous >= since && continuous - since >= Self.maximumAge.nanoseconds
     newestRead = max(newestRead, continuous)
+    let fault = newestRead >= since && newestRead - since >= Self.maximumAge.nanoseconds
     let answer = conclude(live, at: nil, clockFault: fault)
     let read = Int64(clamping: newestRead)
     return record(answer, at: nil, now: read, read: read)
